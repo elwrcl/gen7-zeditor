@@ -1,8 +1,8 @@
 diff --git a/crates/gpui_linux/src/linux/wayland/window.rs b/crates/gpui_linux/src/linux/wayland/window.rs
-index 8d92234..2584a88 100644
+index 1f7d22d..7fa876b 100644
 --- a/crates/gpui_linux/src/linux/wayland/window.rs
 +++ b/crates/gpui_linux/src/linux/wayland/window.rs
-@@ -549,6 +549,26 @@ pub struct WaylandWindowStatePtr {
+@@ -552,6 +552,26 @@ pub struct WaylandWindowStatePtr {
      frame_loop: Rc<Cell<FrameLoop>>,
      frame_ping: Ping,
      scheduled_frame_at: Rc<Cell<Option<Instant>>>,
@@ -29,7 +29,7 @@ index 8d92234..2584a88 100644
  }
  
  impl WaylandWindowState {
-@@ -878,6 +898,9 @@ impl WaylandWindow {
+@@ -888,6 +908,9 @@ impl WaylandWindow {
              frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
              frame_ping,
              scheduled_frame_at: Rc::new(Cell::new(None)),
@@ -39,7 +39,7 @@ index 8d92234..2584a88 100644
          });
  
          // Kick things off
-@@ -966,7 +989,8 @@ impl WaylandWindowStatePtr {
+@@ -976,7 +999,8 @@ impl WaylandWindowStatePtr {
          let mut state = self.state.borrow_mut();
  
          let frame_loop = self.frame_loop.get();
@@ -49,7 +49,7 @@ index 8d92234..2584a88 100644
              return;
          }
  
-@@ -1010,6 +1034,9 @@ impl WaylandWindowStatePtr {
+@@ -1020,6 +1044,9 @@ impl WaylandWindowStatePtr {
          // Another wl_surface commit may have carried this callback while a retry
          // timer owned the render-loop wakeup.
          self.state.borrow_mut().pending_frame_callback = None;
@@ -59,7 +59,7 @@ index 8d92234..2584a88 100644
          if self.frame_loop.get() == FrameLoop::AwaitingCallback {
              self.frame(signal_at, FrameRequestSource::NativeCallback);
          }
-@@ -1045,6 +1072,18 @@ impl WaylandWindowStatePtr {
+@@ -1055,6 +1082,18 @@ impl WaylandWindowStatePtr {
                      .set(PlatformFrameSignal::capture(Instant::now));
                  self.frame_ping.ping();
              }
@@ -78,7 +78,7 @@ index 8d92234..2584a88 100644
              FrameLoop::Ticking => {
                  self.frame_loop.set(FrameLoop::RescheduleRequested);
              }
-@@ -1054,6 +1093,25 @@ impl WaylandWindowStatePtr {
+@@ -1064,6 +1103,25 @@ impl WaylandWindowStatePtr {
          }
      }
  

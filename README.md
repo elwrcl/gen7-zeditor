@@ -16,7 +16,8 @@ model by Anthropic; see [How this was made](#how-this-was-made).
 ## Why stock Zed is slow on old GPUs
 
 Zed's renderer (GPUI on wgpu) redraws the whole window every frame. Profiling
-with apitrace on the HD 4000 at 1920×1060 showed ~52 ms of GPU time per frame:
+a Zed release before 1.30 with apitrace on the HD 4000 at 1920×1060 showed
+~52 ms of GPU time per frame:
 
 | Work per frame                | GPU time | Cause                                                                  |
 | ----------------------------- | -------- | ---------------------------------------------------------------------- |
@@ -37,16 +38,20 @@ miss the 16.7 ms refresh interval.
 
 ## Patches
 
-- **`0001-gpui_wgpu-skip-redundant-fragment-work`** (shaders only, output is
-  pixel-identical):
-  - quad and shadow geometry is clipped to the content mask in the vertex shader,
-    so masked-out pixels are never rasterized;
-  - the vertex shader passes the "plain solid background" interior of a quad as a
-    flat varying, and those pixels return without loading the quad record;
-  - pixels deep inside a drop shadow (past the gaussian tail and corner radius)
-    return full coverage without running the blur loop.
+- **`0001-gpui_wgpu-skip-redundant-fragment-work`** (shaders only):
+  - the vertex shader passes the "plain solid background" interior of a bordered
+    or rounded quad as a flat varying, and those pixels return without loading
+    the quad record or evaluating the SDF;
+  - pixels deep inside a drop shadow, where its coverage is exactly 1, return
+    without evaluating the blur.
 
-  GPU time per frame: 52 ms → 7.2 ms.
+  The patch used to do more. Zed 1.30 clips quads and shadows to the content
+  mask itself, draws opaque rectangles front to back with a depth test and
+  replaced the shadow's blur loop with a closed formula, so those parts were
+  dropped.
+
+  Output is pixel-identical on llvmpipe; on the HD 4000 a few shadow interiors
+  differ by 1/255, from the GPU's own rounding.
 
 - **`0002-gpui_linux-start-frames-before-the-compositor-callback`** (Wayland):
   when a redraw is requested while the last frame's callback is still pending,
@@ -76,6 +81,15 @@ file, OpenGL backend:
 | Holding an arrow key (35 repeats/s), frames drawn/s | 13.3             | 58.7    |
 | Wheel scrolling, frames drawn/s                     | 13.3             | 48.2    |
 | Wheel scrolling, laptop panel (1366×768)            | –                | 59.1    |
+
+With the shaders of Zed 1.30.2, drawn offscreen at 1920×1060 on the HD 4000
+(hasvk; OpenGL is within 3 ms), time per frame including ~3.3 ms of overhead:
+
+| Scene                                     | Stock 1.30.2 | Patch 0001 |
+| ----------------------------------------- | ------------ | ---------- |
+| Zed-like window (shadow, panels, editor)  | 17 ms        | 8 ms       |
+| 3 full-window bordered, rounded quads     | 47 ms        | 9 ms       |
+| 3 full-window drop shadows                | 30 ms        | 10 ms      |
 
 ## Using it
 
