@@ -1,12 +1,13 @@
 # gen7-zeditor
 
 [Zed](https://zed.dev) from nixpkgs with a few patches that make it usable on
-slow GPUs. It is developed on an Intel HD Graphics 4000 (Ivy Bridge, Gen7)
+slow GPUs, and a [Jujutsu](https://jj-vcs.dev) panel in place of the Git one. It is developed on an Intel HD Graphics 4000 (Ivy Bridge, Gen7)
 laptop, where stock Zed scrolls at ~13 fps on a 1080p screen; with these patches
 it reaches ~60 fps.
 
-The flake builds nixpkgs' `zed-editor` with the patches in [`patches/`](patches)
-applied. CI builds every change and pushes it to the
+The flake builds nixpkgs' `zed-editor` with the patches in [`patches/`](patches).
+0001–0003 apply to the GPUI crates (Zed's UI framework, vendored from
+[zed-industries/gpui](https://github.com/zed-industries/gpui)), 0004 to Zed. CI builds every change and pushes it to the
 [`zeditor`](https://zeditor.cachix.org) Cachix cache, so consumers download the
 result instead of compiling Zed.
 
@@ -71,6 +72,8 @@ miss the 16.7 ms refresh interval.
   `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` exposes such a driver and Zed
   prefers it. Without the variable nothing changes.
 
+- **`0004-git_ui-add-a-jujutsu-panel`**: see [Jujutsu panel](#jujutsu-panel).
+
 ### Measurements
 
 HD 4000, niri, tiled full-width window on a 1920×1080 monitor, 2923-line Rust
@@ -125,7 +128,8 @@ programs.zed-editor = {
 ```
 
 `overlays.default` applies the same patches to your own nixpkgs' `zed-editor`,
-but that build will not be in the cache unless the revisions match.
+but that build will not be in the cache unless the revisions match. It needs Zed
+1.33 or a nearby release: older ones still have GPUI in Zed's own source tree.
 
 ### Try it without installing
 
@@ -145,6 +149,35 @@ nix run github:elwrcl/gen7-zeditor
   extra GPU work while scrolling. Check which backend is used with
   `grep 'Selected GPU adapter' ~/.local/share/zed/logs/Zed.log`.
 
+## Jujutsu panel
+
+`ctrl-shift-g` opens it. It runs the `jj` on your `PATH` and needs a local
+project.
+
+- The files changed in the working copy and its parents. Clicking one shows its
+  diff; the working copy's side can be edited. Right-click to squash, move or
+  discard a file.
+- A description editor: `alt-enter` describes the working copy, `ctrl-enter`
+  also starts a new change (`jj commit`).
+- The log graph, filtered by a revset. Clicking a change lists its files;
+  right-click for edit, new, describe, squash, rebase, merge, duplicate, revert,
+  bookmark, push and abandon.
+- Undo, redo, absorb, fetch, push, and the operation log, which can restore an
+  earlier operation.
+
+Zed's Git UI is still there but off by default. To get it back:
+
+```json
+{
+  "git_panel": { "button": true },
+  "title_bar": { "show_branch_name": true, "show_worktree_name": true },
+  "git": { "show_stage_restore_buttons": true }
+}
+```
+
+The change markers in the editor's gutter and the inline blame still come from
+Git, so they need a colocated repository (`jj git init --colocate`).
+
 ## Updates
 
 A weekly workflow updates nixpkgs, builds Zed with the patches and only commits
@@ -159,15 +192,16 @@ incremental setup that uses the dev shell (same toolchain, libraries and
 vendored crates as the package):
 
 ```sh
-scripts/dev-setup.sh ../zed-work   # once: Zed at the locked tag + patches, vendored crates
+scripts/dev-setup.sh ../zed-work   # once: patched Zed and GPUI checkouts, vendored crates
 scripts/dev-build.sh ../zed-work   # after each change
 ../zed-work/out/bin/zeditor
 ```
 
 The first build takes as long as a full build; after that, a change to
 `gpui_linux` or `gpui_wgpu` rebuilds in about six minutes on an i5-3210M
-(`release-fast` profile: no LTO, 16 codegen units). Edit `../zed-work/zed`, then
-regenerate the patches with `scripts/update-patches.sh ../zed-work/zed`.
+(`release-fast` profile: no LTO, 16 codegen units). Edit `../zed-work/gpui`
+or `../zed-work/zed`, then regenerate the patches with
+`scripts/update-patches.sh ../zed-work`.
 
 ## How this was made
 

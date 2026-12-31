@@ -1,0 +1,2626 @@
+diff --git a/assets/keymaps/default-linux.json b/assets/keymaps/default-linux.json
+index db71a22..f2c37a4 100644
+--- a/assets/keymaps/default-linux.json
++++ b/assets/keymaps/default-linux.json
+@@ -709,7 +709,7 @@
+       "ctrl-shift-m": "diagnostics::Deploy",
+       "ctrl-shift-e": "project_panel::ToggleFocus",
+       "ctrl-shift-b": "outline_panel::ToggleFocus",
+-      "ctrl-shift-g": "git_panel::ToggleFocus",
++      "ctrl-shift-g": "jj_panel::ToggleFocus",
+       "ctrl-shift-d": "debug_panel::ToggleFocus",
+       "ctrl-?": "agent::ToggleFocus",
+       "alt-save": "workspace::SaveAll",
+@@ -1108,6 +1108,21 @@
+       "escape": "git::Cancel",
+     },
+   },
++  {
++    "context": "JjDescription > Editor",
++    "bindings": {
++      "enter": "editor::Newline",
++      "ctrl-enter": "jj_panel::Commit",
++      "alt-enter": "jj_panel::Describe",
++    },
++  },
++  {
++    "context": "JjPromptModal > Editor && mode == auto_height",
++    "bindings": {
++      "enter": "editor::Newline",
++      "ctrl-enter": "menu::Confirm",
++    },
++  },
+   {
+     "context": "GitCommit > Editor && mode == auto_height",
+     "bindings": {
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 6395cf2..f75361a 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -630,9 +630,9 @@
+     // Whether to show git status indicators on the branch icon in the titlebar.
+     "show_branch_status_icon": false,
+     // Whether to show the branch name button in the titlebar.
+-    "show_branch_name": true,
++    "show_branch_name": false,
+     // Whether to show the worktree name button in the titlebar.
+-    "show_worktree_name": true,
++    "show_worktree_name": false,
+     // Whether to show the project host and name in the titlebar.
+     "show_project_items": true,
+     // Whether to show onboarding banners in the titlebar.
+@@ -1100,7 +1100,7 @@
+     // Show "relative" or "absolute" dates in commit history.
+     "date_style": "relative",
+     // Whether to show the git panel button in the status bar.
+-    "button": true,
++    "button": false,
+     // Where to dock the git panel. Can be 'left' or 'right'.
+     "dock": "right",
+     // Default width of the git panel.
+@@ -1937,7 +1937,7 @@
+     // "path_style": "file_name_first" or "file_path_first"
+     "path_style": "file_name_first",
+     // Whether to show the stage and restore buttons on diff hunks.
+-    "show_stage_restore_buttons": true,
++    "show_stage_restore_buttons": false,
+     // Directory where git worktrees are created, relative to the repository
+     // working directory.
+     //
+diff --git a/crates/git_ui/src/git_ui.rs b/crates/git_ui/src/git_ui.rs
+index c5c3a54..2e830b6 100644
+--- a/crates/git_ui/src/git_ui.rs
++++ b/crates/git_ui/src/git_ui.rs
+@@ -50,6 +50,8 @@ pub mod git_graph;
+ pub mod git_panel;
+ mod git_panel_settings;
+ pub mod git_picker;
++mod jj;
++pub mod jj_panel;
+ mod git_runtime_diagnostics;
+ mod git_timestamp;
+ pub mod multi_diff_view;
+@@ -117,6 +119,7 @@ pub fn init(cx: &mut App) {
+         branch_diff::BranchDiff::register(workspace, cx);
+         CommitModal::register(workspace);
+         git_panel::register(workspace);
++        jj_panel::register(workspace);
+         repository_selector::register(workspace);
+         git_picker::register(workspace);
+ 
+diff --git a/crates/git_ui/src/jj.rs b/crates/git_ui/src/jj.rs
+new file mode 100644
+index 0000000..172e2c6
+--- /dev/null
++++ b/crates/git_ui/src/jj.rs
+@@ -0,0 +1,368 @@
++//! Talks to the `jj` command line tool. Everything here is independent of the UI.
++
++use anyhow::{Context as _, Result, anyhow, bail};
++use serde::Deserialize;
++use std::{
++    collections::HashMap,
++    path::{Path, PathBuf},
++    sync::Arc,
++};
++use util::command::{Stdio, new_command};
++
++/// Separates the graph `jj log` draws from the JSON that follows it. JSON
++/// escapes control characters, so it can't occur in the data.
++const DATA_MARKER: char = '\x1f';
++
++const CHANGE_TEMPLATE: &str = r#""\x1f[" ++ separate(",",
++    json(change_id),
++    json(change_id.shortest(8).prefix()),
++    json(change_id.shortest(8).rest()),
++    json(commit_id),
++    json(description),
++    json(author.name()),
++    json(author.timestamp().ago()),
++    json(stringify(bookmarks.join(" "))),
++    json(empty),
++    json(conflict),
++    json(immutable),
++    json(current_working_copy),
++    json(divergent)
++) ++ "]\n""#;
++
++const FILES_TEMPLATE: &str = r#""[" ++ json(commit_id) ++ ",[" ++ self.diff().files().map(|f| "[" ++ separate(",",
++    json(f.status_char()),
++    json(stringify(f.source().path())),
++    json(stringify(f.path())),
++    json(f.target().conflict())
++) ++ "]").join(",") ++ "]]\n""#;
++
++const OPERATION_TEMPLATE: &str = r#""[" ++ separate(",",
++    json(stringify(id.short())),
++    json(stringify(description.first_line())),
++    json(stringify(time.start().ago())),
++    json(current_operation)
++) ++ "]\n""#;
++
++#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
++pub struct Change {
++    pub change_id: String,
++    /// The shortest unique prefix of the change id, and what follows it when
++    /// the id is shown with eight characters.
++    pub id_prefix: String,
++    pub id_rest: String,
++    pub commit_id: String,
++    pub description: String,
++    pub author: String,
++    pub age: String,
++    pub bookmarks: String,
++    pub empty: bool,
++    pub conflict: bool,
++    pub immutable: bool,
++    pub working_copy: bool,
++    pub divergent: bool,
++}
++
++impl Change {
++    /// The change id survives rewrites, so it stays right when the panel is
++    /// slightly behind the repository. Divergent changes share theirs.
++    pub fn revision(&self) -> &str {
++        if self.divergent {
++            &self.commit_id
++        } else {
++            &self.change_id
++        }
++    }
++
++    pub fn short_id(&self) -> String {
++        format!("{}{}", self.id_prefix, self.id_rest)
++    }
++
++    pub fn title(&self) -> &str {
++        self.description.lines().next().unwrap_or_default()
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
++pub struct ChangedFile {
++    pub status: char,
++    /// Differs from `path` for renames and copies.
++    pub source_path: String,
++    pub path: String,
++    pub conflict: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
++pub struct Operation {
++    pub id: String,
++    pub description: String,
++    pub age: String,
++    pub current: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum LogLine {
++    Change { graph: String, change: Arc<Change> },
++    Graph(String),
++}
++
++/// A `jj` workspace on disk.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Repo {
++    root: PathBuf,
++}
++
++impl Repo {
++    pub async fn discover(directory: &Path) -> Result<Option<Self>> {
++        // `jj root` fails the same way for "no repo" and for real problems, so
++        // look for the directory first.
++        if !directory
++            .ancestors()
++            .any(|ancestor| ancestor.join(".jj").is_dir())
++        {
++            return Ok(None);
++        }
++        let root = run_in(directory, &["root", "--ignore-working-copy"]).await?;
++        Ok(Some(Self {
++            root: PathBuf::from(root.trim_end_matches(['\r', '\n'])),
++        }))
++    }
++
++    pub async fn initialize(directory: &Path) -> Result<()> {
++        run_in(directory, &["git", "init", "--colocate"]).await?;
++        Ok(())
++    }
++
++    pub fn root(&self) -> &Path {
++        &self.root
++    }
++
++    pub async fn run(&self, args: &[impl AsRef<str>]) -> Result<String> {
++        run_in(&self.root, args).await
++    }
++
++    /// Runs a query without snapshotting the working copy.
++    async fn query(&self, args: &[&str]) -> Result<String> {
++        let mut args = args.to_vec();
++        args.push("--ignore-working-copy");
++        self.run(&args).await
++    }
++
++    /// Records the files on disk in the working-copy change.
++    pub async fn snapshot(&self) -> Result<()> {
++        self.run(&["util", "snapshot"]).await?;
++        Ok(())
++    }
++
++    pub async fn log(&self, revset: Option<&str>) -> Result<Vec<LogLine>> {
++        let mut args = vec!["log", "-T", CHANGE_TEMPLATE];
++        let revset = revset.map(|revset| format!("--revisions={revset}"));
++        if let Some(revset) = &revset {
++            args.push(revset);
++        }
++        parse_log(&self.query(&args).await?)
++    }
++
++    /// The working-copy change followed by its parents.
++    pub async fn working_copy(&self) -> Result<Vec<Arc<Change>>> {
++        let output = self
++            .query(&["log", "--no-graph", "-r", "@ | @-", "-T", CHANGE_TEMPLATE])
++            .await?;
++        let mut changes = parse_log(&output)?
++            .into_iter()
++            .filter_map(|line| match line {
++                LogLine::Change { change, .. } => Some(change),
++                LogLine::Graph(_) => None,
++            })
++            .collect::<Vec<_>>();
++        changes.sort_by_key(|change| !change.working_copy);
++        Ok(changes)
++    }
++
++    /// Changed files by commit id.
++    pub async fn changed_files(
++        &self,
++        commit_ids: &[String],
++    ) -> Result<HashMap<String, Vec<ChangedFile>>> {
++        if commit_ids.is_empty() {
++            return Ok(HashMap::default());
++        }
++        let revset = commit_ids.join(" | ");
++        parse_changed_files(
++            &self
++                .query(&["log", "--no-graph", "-r", &revset, "-T", FILES_TEMPLATE])
++                .await?,
++        )
++    }
++
++    pub async fn operations(&self) -> Result<Vec<Operation>> {
++        let output = self
++            .query(&[
++                "op",
++                "log",
++                "--no-graph",
++                "-n",
++                "100",
++                "-T",
++                OPERATION_TEMPLATE,
++            ])
++            .await?;
++        output.lines().map(parse_json).collect()
++    }
++
++    /// The contents of a file, or a placeholder for binary files.
++    pub async fn file_text(&self, revset: &str, path: &str) -> Result<String> {
++        let text = self
++            .query(&["file", "show", "-r", revset, &fileset(path)])
++            .await?;
++        if text.contains('\0') {
++            return Ok("(binary file)\n".into());
++        }
++        Ok(text)
++    }
++
++    /// Moves changes from one revision into another (its parent when `into` is
++    /// `None`). jj would open an editor to combine two descriptions; join them
++    /// instead.
++    pub async fn squash(&self, from: &str, into: Option<&str>) -> Result<()> {
++        let into = match into {
++            Some(into) => into.to_string(),
++            None => format!("{from}-"),
++        };
++        let source = self.description(from).await?;
++        let destination = self.description(&into).await?;
++        let mut args = vec![
++            "squash".to_string(),
++            format!("--from={from}"),
++            format!("--into={into}"),
++        ];
++        if let Some(message) = combined_description(&destination, &source) {
++            args.push(format!("--message={message}"));
++        }
++        self.run(&args).await?;
++        Ok(())
++    }
++
++    async fn description(&self, revset: &str) -> Result<String> {
++        let output = self
++            .query(&[
++                "log",
++                "--no-graph",
++                "-r",
++                revset,
++                "-T",
++                "json(description) ++ \"\\n\"",
++            ])
++            .await?;
++        let mut descriptions = output.lines();
++        let (Some(description), None) = (descriptions.next(), descriptions.next()) else {
++            bail!("expected exactly one revision for {revset}");
++        };
++        parse_json(description)
++    }
++}
++
++/// Selects exactly one path relative to the repository root.
++pub fn fileset(path: &str) -> String {
++    let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
++    format!("root-file:\"{escaped}\"")
++}
++
++fn combined_description(destination: &str, source: &str) -> Option<String> {
++    let (destination, source) = (destination.trim_end(), source.trim_end());
++    (!destination.is_empty() && !source.is_empty()).then(|| format!("{destination}\n\n{source}"))
++}
++
++fn parse_json<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T> {
++    serde_json::from_str(text).with_context(|| format!("unexpected output from jj: {text}"))
++}
++
++fn parse_log(output: &str) -> Result<Vec<LogLine>> {
++    output
++        .lines()
++        .map(|line| match line.split_once(DATA_MARKER) {
++            Some((graph, data)) => Ok(LogLine::Change {
++                graph: graph.trim_end().to_string(),
++                change: Arc::new(parse_json(data)?),
++            }),
++            None => Ok(LogLine::Graph(line.trim_end().to_string())),
++        })
++        .collect()
++}
++
++fn parse_changed_files(output: &str) -> Result<HashMap<String, Vec<ChangedFile>>> {
++    output.lines().map(parse_json).collect()
++}
++
++async fn run_in(directory: &Path, args: &[impl AsRef<str>]) -> Result<String> {
++    let output = new_command("jj")
++        .current_dir(directory)
++        .args(["--no-pager", "--color=never"])
++        .args(args.iter().map(|arg| arg.as_ref()))
++        // There is no terminal: fail instead of waiting for an editor or a password.
++        .env("JJ_EDITOR", "false")
++        .env("GIT_TERMINAL_PROMPT", "0")
++        .stdin(Stdio::null())
++        .output()
++        .await
++        .map_err(|error| match error.kind() {
++            std::io::ErrorKind::NotFound => anyhow!("`jj` was not found on PATH"),
++            _ => anyhow!(error).context("failed to run jj"),
++        })?;
++    if !output.status.success() {
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        bail!("{}", stderr.trim());
++    }
++    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const CHANGE: &str =
++        r#"["qktv","q","ktv","00f6","merge\n\nbody","me","now","main",true,true,false,true,false]"#;
++
++    #[test]
++    fn parses_graph_and_changes() {
++        let lines = parse_log(&format!("@    \x1f{CHANGE}\n├─╮\n")).unwrap();
++        let LogLine::Change { graph, change } = &lines[0] else {
++            panic!("expected a change");
++        };
++        assert_eq!(graph, "@");
++        assert_eq!(change.title(), "merge");
++        assert_eq!(change.short_id(), "qktv");
++        assert!(change.empty && change.conflict && change.working_copy && !change.immutable);
++        assert_eq!(lines[1], LogLine::Graph("├─╮".into()));
++    }
++
++    #[test]
++    fn divergent_changes_use_the_commit_id() {
++        let mut change: Change = parse_json(CHANGE).unwrap();
++        assert_eq!(change.revision(), "qktv");
++        change.divergent = true;
++        assert_eq!(change.revision(), "00f6");
++    }
++
++    #[test]
++    fn parses_changed_files() {
++        let files =
++            parse_changed_files("[\"77\",[[\"R\",\"a\",\"b \\\"q\\\" ğ\",false]]]\n[\"00\",[]]\n")
++                .unwrap();
++        assert_eq!(files["77"][0].status, 'R');
++        assert_eq!(files["77"][0].source_path, "a");
++        assert_eq!(files["77"][0].path, "b \"q\" ğ");
++        assert!(files["00"].is_empty());
++    }
++
++    #[test]
++    fn quotes_filesets() {
++        assert_eq!(fileset(r#"a "b"\c"#), r#"root-file:"a \"b\"\\c""#);
++    }
++
++    #[test]
++    fn combines_descriptions_only_when_both_exist() {
++        assert_eq!(combined_description("a\n", ""), None);
++        assert_eq!(combined_description("", "b\n"), None);
++        assert_eq!(combined_description("a\n", "b\n").unwrap(), "a\n\nb");
++    }
++}
+diff --git a/crates/git_ui/src/jj_panel.rs b/crates/git_ui/src/jj_panel.rs
+new file mode 100644
+index 0000000..6e162e8
+--- /dev/null
++++ b/crates/git_ui/src/jj_panel.rs
+@@ -0,0 +1,2002 @@
++//! A source control panel for Jujutsu repositories.
++
++use crate::{
++    commit_view::{GitBlob, build_buffer},
++    git_panel_settings::GitPanelSettings,
++    jj::{Change, ChangedFile, LogLine, Operation, Repo, fileset},
++    multi_diff_view::MultiDiffView,
++};
++use anyhow::{Context as _, Result};
++use editor::Editor;
++use git::repository::RepoPath;
++use git_ui_core::file_diff_view::build_buffer_diff;
++use gpui::{
++    Anchor, AnyElement, AsyncWindowContext, ClipboardItem, DismissEvent, Entity, EventEmitter,
++    FocusHandle, Focusable, MouseDownEvent, Pixels, Point, Subscription, Task,
++    UniformListScrollHandle, WeakEntity, actions, anchored, deferred, uniform_list,
++};
++use language::Capability;
++use notifications::status_toast::StatusToast;
++use project::{Fs, Project, git_store::GitStoreEvent};
++use settings::Settings as _;
++use std::{
++    collections::{HashMap, HashSet},
++    ops::Range,
++    path::PathBuf,
++    sync::Arc,
++    time::Duration,
++};
++use ui::{
++    ContextMenu, ContextMenuEntry, ListItem, PopoverMenu, Tooltip, WithScrollbar as _, prelude::*,
++};
++use util::ResultExt as _;
++use workspace::{
++    ModalView, OpenOptions, Workspace,
++    dock::{DockPosition, Panel, PanelEvent},
++    notifications::{DetachAndPromptErr as _, NotifyTaskExt as _},
++};
++
++const PANEL_KEY: &str = "JjPanel";
++/// Long enough to group the events of one save or one `jj` command.
++const REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
++
++actions!(
++    jj_panel,
++    [
++        /// Toggles focus on the Jujutsu panel.
++        ToggleFocus,
++        /// Reloads the state of the Jujutsu repository.
++        Refresh,
++        /// Sets the description of the working-copy change.
++        Describe,
++        /// Describes the working-copy change and starts a new one on top.
++        Commit,
++        /// Starts a new change on top of the working copy.
++        New,
++        /// Moves the working-copy changes into the parent change.
++        Squash,
++        /// Moves the working-copy changes into the ancestors that last touched those lines.
++        Absorb,
++        /// Undoes the last Jujutsu operation.
++        Undo,
++        /// Redoes the last undone Jujutsu operation.
++        Redo,
++        /// Fetches from the Git remotes.
++        Fetch,
++        /// Pushes the tracked bookmarks to the Git remote.
++        Push,
++        /// Shows the changes in the working copy.
++        ShowDiff,
++    ]
++);
++
++pub fn register(workspace: &mut Workspace) {
++    workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
++        workspace.toggle_panel_focus::<JjPanel>(window, cx);
++    });
++
++    fn on_panel<A: gpui::Action>(
++        workspace: &mut Workspace,
++        run: impl Fn(&mut JjPanel, &mut Window, &mut Context<JjPanel>) + 'static,
++    ) {
++        workspace.register_action(move |workspace, _: &A, window, cx| {
++            if let Some(panel) = workspace.panel::<JjPanel>(cx) {
++                panel.update(cx, |panel, cx| run(panel, window, cx));
++            }
++        });
++    }
++    on_panel::<Refresh>(workspace, |panel, _, cx| panel.refresh(cx));
++    on_panel::<Describe>(workspace, |panel, window, cx| {
++        panel.describe_working_copy(false, window, cx)
++    });
++    on_panel::<Commit>(workspace, |panel, window, cx| {
++        panel.describe_working_copy(true, window, cx)
++    });
++    on_panel::<New>(workspace, |panel, window, cx| {
++        panel.run(["new"], None, window, cx)
++    });
++    on_panel::<Squash>(workspace, |panel, window, cx| {
++        panel.squash("@".into(), None, window, cx)
++    });
++    on_panel::<Absorb>(workspace, |panel, window, cx| {
++        panel.run(["absorb"], Some("Absorbed into ancestors"), window, cx)
++    });
++    on_panel::<Undo>(workspace, |panel, window, cx| {
++        panel.run(["undo"], Some("Undid the last operation"), window, cx)
++    });
++    on_panel::<Redo>(workspace, |panel, window, cx| {
++        panel.run(["redo"], Some("Redid the operation"), window, cx)
++    });
++    on_panel::<Fetch>(workspace, |panel, window, cx| {
++        panel.run(["git", "fetch"], Some("Fetched"), window, cx)
++    });
++    on_panel::<Push>(workspace, |panel, window, cx| {
++        panel.run(["git", "push"], Some("Pushed"), window, cx)
++    });
++    on_panel::<ShowDiff>(workspace, |panel, window, cx| {
++        if let Some(change) = panel.state.working_copy.first().cloned() {
++            panel.open_diff(change, None, window, cx);
++        }
++    });
++}
++
++#[derive(Default)]
++struct RepoState {
++    repo: Option<Repo>,
++    /// The working-copy change, then its parents.
++    working_copy: Vec<Arc<Change>>,
++    log: Vec<LogLine>,
++    files: HashMap<String, Vec<ChangedFile>>,
++    operations: Vec<Operation>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum View {
++    Changes,
++    Operations,
++}
++
++#[derive(Clone)]
++enum Row {
++    Section(SharedString),
++    /// The working copy or one of its parents, above its files.
++    Group(Arc<Change>),
++    File {
++        change: Arc<Change>,
++        file: ChangedFile,
++        /// Graph columns to keep free on the left, for files within the log.
++        graph_width: usize,
++    },
++    Note(SharedString),
++    Change {
++        graph: SharedString,
++        change: Arc<Change>,
++    },
++    Graph(SharedString),
++    Operation(Operation),
++}
++
++struct OpenContextMenu {
++    menu: Entity<ContextMenu>,
++    position: Point<Pixels>,
++    _subscription: Subscription,
++}
++
++pub struct JjPanel {
++    project: Entity<Project>,
++    workspace: WeakEntity<Workspace>,
++    fs: Arc<dyn Fs>,
++    focus_handle: FocusHandle,
++    scroll_handle: UniformListScrollHandle,
++    message_editor: Entity<Editor>,
++    revset_editor: Entity<Editor>,
++    /// The description last put into the message editor. While the editor still
++    /// contains it, it follows the working copy; otherwise it's the user's draft.
++    loaded_description: String,
++    revset: Option<String>,
++    view: View,
++    state: RepoState,
++    /// Change ids whose files are listed in the log.
++    expanded: HashSet<String>,
++    collapsed_groups: HashSet<String>,
++    rows: Vec<Row>,
++    error: Option<SharedString>,
++    loaded: bool,
++    active: bool,
++    stale: bool,
++    running: bool,
++    context_menu: Option<OpenContextMenu>,
++    refresh_task: Task<()>,
++    _subscriptions: Vec<Subscription>,
++}
++
++impl JjPanel {
++    pub async fn load(
++        workspace: WeakEntity<Workspace>,
++        mut cx: AsyncWindowContext,
++    ) -> Result<Entity<Self>> {
++        workspace.update_in(&mut cx, Self::new)
++    }
++
++    fn new(
++        workspace: &mut Workspace,
++        window: &mut Window,
++        cx: &mut Context<Workspace>,
++    ) -> Entity<Self> {
++        let project = workspace.project().clone();
++        let fs = workspace.app_state().fs.clone();
++        let workspace = workspace.weak_handle();
++        cx.new(|cx| {
++            let message_editor = cx.new(|cx| {
++                let mut editor = Editor::auto_height(2, 8, window, cx);
++                editor.set_placeholder_text("Describe the working copy", window, cx);
++                editor.set_show_gutter(false, cx);
++                editor.set_show_wrap_guides(false, cx);
++                editor.set_show_indent_guides(false, cx);
++                editor
++            });
++            let revset_editor = cx.new(|cx| {
++                let mut editor = Editor::single_line(window, cx);
++                editor.set_placeholder_text("Filter by revset, e.g. all() or mine()", window, cx);
++                editor
++            });
++            let git_store = project.read(cx).git_store().clone();
++            let subscriptions = vec![
++                cx.subscribe(&project, |this: &mut Self, _, event, cx| match event {
++                    project::Event::WorktreeUpdatedEntries(..)
++                    | project::Event::WorktreeAdded(_)
++                    | project::Event::WorktreeRemoved(_) => this.schedule_refresh(cx),
++                    _ => {}
++                }),
++                // `.jj` itself isn't watched, but commands run in a terminal
++                // also update the colocated Git repository.
++                cx.subscribe(&git_store, |this: &mut Self, _, event, cx| {
++                    if let GitStoreEvent::RepositoryUpdated(..) = event {
++                        this.schedule_refresh(cx)
++                    }
++                }),
++                cx.observe_window_activation(window, |this: &mut Self, window, cx| {
++                    if window.is_window_active() {
++                        this.schedule_refresh(cx)
++                    }
++                }),
++            ];
++            Self {
++                project,
++                workspace,
++                fs,
++                focus_handle: cx.focus_handle(),
++                scroll_handle: UniformListScrollHandle::new(),
++                message_editor,
++                revset_editor,
++                loaded_description: String::new(),
++                revset: None,
++                view: View::Changes,
++                state: RepoState::default(),
++                expanded: HashSet::default(),
++                collapsed_groups: HashSet::default(),
++                rows: Vec::new(),
++                error: None,
++                loaded: false,
++                active: false,
++                stale: true,
++                running: false,
++                context_menu: None,
++                refresh_task: Task::ready(()),
++                _subscriptions: subscriptions,
++            }
++        })
++    }
++
++    fn schedule_refresh(&mut self, cx: &mut Context<Self>) {
++        self.stale = true;
++        if self.active && !self.running {
++            self.refresh_after(REFRESH_DEBOUNCE, cx);
++        }
++    }
++
++    fn refresh(&mut self, cx: &mut Context<Self>) {
++        self.refresh_after(Duration::ZERO, cx);
++    }
++
++    fn refresh_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
++        self.stale = false;
++        self.refresh_task = cx.spawn(async move |this, cx| {
++            if !delay.is_zero() {
++                cx.background_executor().timer(delay).await;
++            }
++            let Ok((directories, revset, expanded, view)) = this.read_with(cx, |this, cx| {
++                (
++                    this.worktree_directories(cx),
++                    this.revset.clone(),
++                    this.expanded.clone(),
++                    this.view,
++                )
++            }) else {
++                return;
++            };
++            let result = cx
++                .background_spawn(load_state(directories, revset, expanded, view))
++                .await;
++            this.update(cx, |this, cx| {
++                this.loaded = true;
++                match result {
++                    Ok(state) => {
++                        this.error = None;
++                        this.state = state;
++                    }
++                    Err(error) => this.error = Some(format!("{error:#}").into()),
++                }
++                this.rebuild_rows();
++                cx.notify();
++            })
++            .ok();
++        });
++    }
++
++    fn worktree_directories(&self, cx: &App) -> Vec<PathBuf> {
++        let project = self.project.read(cx);
++        if !project.is_local() {
++            return Vec::new();
++        }
++        project
++            .visible_worktrees(cx)
++            .map(|worktree| {
++                let worktree = worktree.read(cx);
++                let path = worktree.abs_path();
++                if worktree.is_single_file() {
++                    path.parent().unwrap_or(&path).to_path_buf()
++                } else {
++                    path.to_path_buf()
++                }
++            })
++            .collect()
++    }
++
++    fn rebuild_rows(&mut self) {
++        let mut rows = Vec::new();
++        match self.view {
++            View::Changes => {
++                for change in &self.state.working_copy {
++                    rows.push(Row::Group(change.clone()));
++                    if !self.collapsed_groups.contains(&change.change_id) {
++                        self.push_files(change, 0, &mut rows);
++                    }
++                }
++                rows.push(Row::Section("Log".into()));
++                for line in &self.state.log {
++                    match line {
++                        LogLine::Change { graph, change } => {
++                            rows.push(Row::Change {
++                                graph: graph.clone().into(),
++                                change: change.clone(),
++                            });
++                            if self.expanded.contains(&change.change_id) {
++                                self.push_files(change, graph.chars().count().max(1), &mut rows);
++                            }
++                        }
++                        LogLine::Graph(graph) => rows.push(Row::Graph(graph.clone().into())),
++                    }
++                }
++            }
++            View::Operations => {
++                rows.push(Row::Section("Operation log".into()));
++                rows.extend(self.state.operations.iter().cloned().map(Row::Operation));
++            }
++        }
++        self.rows = rows;
++    }
++
++    fn push_files(&self, change: &Arc<Change>, graph_width: usize, rows: &mut Vec<Row>) {
++        match self.state.files.get(&change.commit_id) {
++            Some(files) if files.is_empty() => rows.push(Row::Note("No changes".into())),
++            Some(files) => rows.extend(files.iter().map(|file| Row::File {
++                change: change.clone(),
++                file: file.clone(),
++                graph_width,
++            })),
++            None => rows.push(Row::Note("Loading…".into())),
++        }
++    }
++
++    /// Puts the working copy's description into the editor, unless that would
++    /// overwrite something the user typed.
++    fn sync_message_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let Some(change) = self.state.working_copy.first() else {
++            return;
++        };
++        let description = change.description.trim_end().to_string();
++        if description == self.loaded_description {
++            return;
++        }
++        if self.message_editor.read(cx).text(cx).trim_end() == self.loaded_description {
++            self.message_editor.update(cx, |editor, cx| {
++                editor.set_text(description.clone(), window, cx)
++            });
++            self.loaded_description = description;
++        }
++    }
++
++    /// Runs an operation, then reloads. Errors from jj are shown as they are.
++    fn perform<F>(
++        &mut self,
++        success: Option<&'static str>,
++        operation: impl FnOnce(Repo) -> F,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Task<bool>
++    where
++        F: Future<Output = Result<()>> + Send + 'static,
++    {
++        let Some(repo) = self.state.repo.clone() else {
++            return Task::ready(false);
++        };
++        if self.running {
++            return Task::ready(false);
++        }
++        self.running = true;
++        cx.notify();
++        let operation = cx.background_spawn(operation(repo));
++        cx.spawn_in(window, async move |this, cx| {
++            let result = operation.await;
++            let succeeded = result.is_ok();
++            this.update_in(cx, |this, window, cx| {
++                this.running = false;
++                this.refresh(cx);
++                match result {
++                    Ok(()) => {
++                        if let Some(message) = success {
++                            this.workspace
++                                .update(cx, |workspace, cx| {
++                                    let toast = StatusToast::new(message, cx, |toast, _| toast);
++                                    workspace.toggle_status_toast(toast, cx);
++                                })
++                                .log_err();
++                        }
++                    }
++                    Err(error) => Task::ready(Err::<(), _>(error)).detach_and_notify_err(
++                        this.workspace.clone(),
++                        window,
++                        cx,
++                    ),
++                }
++                cx.notify();
++            })
++            .log_err();
++            succeeded
++        })
++    }
++
++    fn run<S: Into<String>>(
++        &mut self,
++        args: impl IntoIterator<Item = S>,
++        success: Option<&'static str>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let args: Vec<String> = args.into_iter().map(Into::into).collect();
++        self.perform(
++            success,
++            |repo| async move { repo.run(&args).await.map(drop) },
++            window,
++            cx,
++        )
++        .detach();
++    }
++
++    fn squash(
++        &mut self,
++        from: String,
++        into: Option<String>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        self.perform(
++            None,
++            |repo| async move {
++                repo.snapshot().await?;
++                repo.squash(&from, into.as_deref()).await
++            },
++            window,
++            cx,
++        )
++        .detach();
++    }
++
++    fn describe_working_copy(
++        &mut self,
++        start_new_change: bool,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let message = self.message_editor.read(cx).text(cx).trim_end().to_string();
++        let command = if start_new_change {
++            "commit"
++        } else {
++            "describe"
++        };
++        let args = [command.to_string(), format!("--message={message}")];
++        let done = self.perform(
++            None,
++            |repo| async move { repo.run(&args).await.map(drop) },
++            window,
++            cx,
++        );
++        cx.spawn(async move |this, cx| {
++            if done.await {
++                // The text now is the description, so let the editor follow the
++                // working copy again.
++                this.update(cx, |this, _| this.loaded_description = message)
++                    .ok();
++            }
++        })
++        .detach();
++    }
++
++    fn prompt(
++        &mut self,
++        title: impl Into<SharedString>,
++        initial_text: String,
++        multi_line: bool,
++        on_confirm: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let title = title.into();
++        let panel = cx.weak_entity();
++        self.workspace
++            .update(cx, |workspace, cx| {
++                workspace.toggle_modal(window, cx, |window, cx| {
++                    let editor = cx.new(|cx| {
++                        let mut editor = if multi_line {
++                            Editor::auto_height(4, 18, window, cx)
++                        } else {
++                            Editor::single_line(window, cx)
++                        };
++                        editor.set_show_gutter(false, cx);
++                        editor.set_text(initial_text, window, cx);
++                        editor
++                    });
++                    JjPromptModal {
++                        title,
++                        editor,
++                        on_confirm: Some(Box::new(move |text, window, cx| {
++                            panel
++                                .update(cx, |panel, cx| on_confirm(panel, text, window, cx))
++                                .ok();
++                        })),
++                    }
++                });
++            })
++            .log_err();
++    }
++
++    fn toggle_expanded(&mut self, change: &Change, cx: &mut Context<Self>) {
++        if !self.expanded.remove(&change.change_id) {
++            self.expanded.insert(change.change_id.clone());
++        }
++        self.rebuild_rows();
++        self.refresh(cx);
++        cx.notify();
++    }
++
++    fn toggle_group(&mut self, change: &Change, cx: &mut Context<Self>) {
++        if !self.collapsed_groups.remove(&change.change_id) {
++            self.collapsed_groups.insert(change.change_id.clone());
++        }
++        self.rebuild_rows();
++        cx.notify();
++    }
++
++    fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
++        self.view = view;
++        self.rebuild_rows();
++        self.refresh(cx);
++        cx.notify();
++    }
++
++    fn apply_revset(&mut self, cx: &mut Context<Self>) {
++        let revset = self.revset_editor.read(cx).text(cx).trim().to_string();
++        self.revset = (!revset.is_empty()).then_some(revset);
++        self.refresh(cx);
++    }
++
++    fn open_file(&mut self, file: &ChangedFile, window: &mut Window, cx: &mut Context<Self>) {
++        let Some(repo) = &self.state.repo else {
++            return;
++        };
++        let path = repo.root().join(&file.path);
++        self.workspace
++            .update(cx, |workspace, cx| {
++                workspace
++                    .open_abs_path(path, OpenOptions::default(), window, cx)
++                    .detach_and_prompt_err("Failed to open file", window, cx, |_, _, _| None);
++            })
++            .log_err();
++    }
++
++    /// Opens the diff of one file, or of the whole change.
++    fn open_diff(
++        &mut self,
++        change: Arc<Change>,
++        file: Option<ChangedFile>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let Some(repo) = self.state.repo.clone() else {
++            return;
++        };
++        let project = self.project.clone();
++        let workspace = self.workspace.clone();
++        let title = match &file {
++            Some(file) => {
++                let name = file.path.rsplit('/').next().unwrap_or(&file.path);
++                format!("{name} ({})", change.short_id())
++            }
++            None if change.title().is_empty() => format!("Change {}", change.short_id()),
++            None => format!("{}: {}", change.short_id(), change.title()),
++        };
++        let known_files = match file {
++            Some(file) => Some(vec![file]),
++            None => self.state.files.get(&change.commit_id).cloned(),
++        };
++        let open = cx.spawn_in(window, async move |_, cx| {
++            let files = match known_files {
++                Some(files) => files,
++                None => {
++                    let commit_id = change.commit_id.clone();
++                    let repo = repo.clone();
++                    cx.background_spawn(async move {
++                        let mut files =
++                            repo.changed_files(std::slice::from_ref(&commit_id)).await?;
++                        anyhow::Ok(files.remove(&commit_id).unwrap_or_default())
++                    })
++                    .await?
++                }
++            };
++            anyhow::ensure!(!files.is_empty(), "this change has no file changes");
++
++            let mut entries = Vec::with_capacity(files.len());
++            for file in files {
++                let (old_text, new_text) = cx
++                    .background_spawn({
++                        let repo = repo.clone();
++                        let change = change.clone();
++                        let file = file.clone();
++                        async move {
++                            let old_text = if file.status == 'A' {
++                                String::new()
++                            } else {
++                                let parent = format!("first_parent({})", change.commit_id);
++                                repo.file_text(&parent, &file.source_path).await?
++                            };
++                            // The working copy is shown from disk, so it can be edited.
++                            let new_text = if file.status == 'D' {
++                                Some(String::new())
++                            } else if change.working_copy {
++                                None
++                            } else {
++                                Some(repo.file_text(&change.commit_id, &file.path).await?)
++                            };
++                            anyhow::Ok((old_text, new_text))
++                        }
++                    })
++                    .await?;
++
++                let path = RepoPath::new(&file.path)?;
++                let old_buffer =
++                    historic_buffer(old_text, &path, file.status == 'D', &project, cx).await?;
++                let new_buffer = match new_text {
++                    Some(text) => {
++                        historic_buffer(text, &path, file.status == 'D', &project, cx).await?
++                    }
++                    None => {
++                        let path = repo.root().join(&file.path);
++                        project
++                            .update(cx, |project, cx| project.open_local_buffer(&path, cx))
++                            .await?
++                    }
++                };
++                let diff = build_buffer_diff(&old_buffer, &new_buffer, cx).await?;
++                let base_text = old_buffer.read_with(cx, |buffer, _| Arc::from(buffer.text()));
++                entries.push((path.as_ref().clone(), new_buffer, diff, base_text));
++            }
++            workspace.update_in(cx, |workspace, window, cx| {
++                MultiDiffView::show(title.into(), entries, workspace, window, cx);
++            })
++        });
++        open.detach_and_notify_err(self.workspace.clone(), window, cx);
++    }
++
++    fn change_menu(
++        &self,
++        change: &Arc<Change>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Entity<ContextMenu> {
++        let panel = cx.weak_entity();
++        let change = change.clone();
++        let mutable = !change.immutable;
++        ContextMenu::build(window, cx, move |menu, _, _| {
++            let revision = change.revision().to_string();
++            let entry =
++                |label: &'static str,
++                 enabled: bool,
++                 run: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
++                    let panel = panel.clone();
++                    ContextMenuEntry::new(label)
++                        .disabled(!enabled)
++                        .handler(move |window, cx| {
++                            panel.update(cx, |panel, cx| run(panel, window, cx)).ok();
++                        })
++                };
++            // An entry that runs one jj command.
++            let command = |label: &'static str, enabled: bool, args: Vec<String>| {
++                entry(
++                    label,
++                    enabled,
++                    Box::new(move |panel, window, cx| panel.run(args.clone(), None, window, cx)),
++                )
++            };
++            let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
++
++            menu.item(entry("Show Diff", true, {
++                let change = change.clone();
++                Box::new(move |panel, window, cx| panel.open_diff(change.clone(), None, window, cx))
++            }))
++            .separator()
++            .item(command(
++                "Edit This Change",
++                mutable && !change.working_copy,
++                args(&["edit", &revision]),
++            ))
++            .item(command(
++                "New Change on Top",
++                true,
++                args(&["new", &revision]),
++            ))
++            .item(command(
++                "Insert New Change After",
++                true,
++                args(&["new", "--insert-after", &revision]),
++            ))
++            .item(command(
++                "Insert New Change Before",
++                mutable,
++                args(&["new", "--insert-before", &revision]),
++            ))
++            .item(command(
++                "Merge with Working Copy",
++                !change.working_copy,
++                args(&["new", "@", &revision]),
++            ))
++            .item(command("Duplicate", true, args(&["duplicate", &revision])))
++            .item(command(
++                "Revert in New Change",
++                true,
++                args(&["revert", "-r", &revision, "--insert-after", "@"]),
++            ))
++            .separator()
++            .item(entry("Describe…", mutable, {
++                let change = change.clone();
++                Box::new(move |panel, window, cx| {
++                    let revision = change.revision().to_string();
++                    panel.prompt(
++                        format!("Describe {}", change.short_id()),
++                        change.description.trim_end().to_string(),
++                        true,
++                        move |panel, text, window, cx| {
++                            panel.run(
++                                ["describe".into(), revision, format!("--message={text}")],
++                                None,
++                                window,
++                                cx,
++                            )
++                        },
++                        window,
++                        cx,
++                    )
++                })
++            }))
++            .item(entry("Squash into Parent", mutable, {
++                let revision = revision.clone();
++                Box::new(move |panel, window, cx| panel.squash(revision.clone(), None, window, cx))
++            }))
++            .item(entry(
++                "Squash Working Copy into This",
++                mutable && !change.working_copy,
++                {
++                    let revision = revision.clone();
++                    Box::new(move |panel, window, cx| {
++                        panel.squash("@".into(), Some(revision.clone()), window, cx)
++                    })
++                },
++            ))
++            .separator()
++            .item(command(
++                "Rebase Working Copy's Branch onto This",
++                !change.working_copy,
++                args(&["rebase", "-b", "@", "-d", &revision]),
++            ))
++            .item(command(
++                "Rebase Only the Working Copy onto This",
++                !change.working_copy,
++                args(&["rebase", "-r", "@", "-d", &revision]),
++            ))
++            .separator()
++            .item(entry("Set Bookmark…", true, {
++                let change = change.clone();
++                Box::new(move |panel, window, cx| {
++                    let revision = change.revision().to_string();
++                    panel.prompt(
++                        format!("Bookmark for {}", change.short_id()),
++                        String::new(),
++                        false,
++                        move |panel, name, window, cx| {
++                            let name = name.trim();
++                            if !name.is_empty() {
++                                panel.run(
++                                    ["bookmark", "set", "-r", revision.as_str(), "--", name],
++                                    None,
++                                    window,
++                                    cx,
++                                )
++                            }
++                        },
++                        window,
++                        cx,
++                    )
++                })
++            }))
++            .item(entry("Push This Change", mutable, {
++                let revision = revision.clone();
++                Box::new(move |panel, window, cx| {
++                    panel.run(
++                        ["git", "push", "--change", revision.as_str()],
++                        Some("Pushed"),
++                        window,
++                        cx,
++                    )
++                })
++            }))
++            .separator()
++            .item(entry("Copy Change ID", true, {
++                let id = change.change_id.clone();
++                Box::new(move |_, _, cx| {
++                    cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
++                })
++            }))
++            .item(entry("Copy Commit ID", true, {
++                let id = change.commit_id.clone();
++                Box::new(move |_, _, cx| {
++                    cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
++                })
++            }))
++            .separator()
++            .item(command("Abandon", mutable, args(&["abandon", &revision])))
++        })
++    }
++
++    fn file_menu(
++        &self,
++        change: &Arc<Change>,
++        file: &ChangedFile,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Entity<ContextMenu> {
++        let panel = cx.weak_entity();
++        let change = change.clone();
++        let file = file.clone();
++        ContextMenu::build(window, cx, move |menu, _, _| {
++            let entry = |label: &'static str,
++                         enabled: bool,
++                         run: fn(
++                &mut Self,
++                &Arc<Change>,
++                &ChangedFile,
++                &mut Window,
++                &mut Context<Self>,
++            )| {
++                let panel = panel.clone();
++                let change = change.clone();
++                let file = file.clone();
++                ContextMenuEntry::new(label)
++                    .disabled(!enabled)
++                    .handler(move |window, cx| {
++                        panel
++                            .update(cx, |panel, cx| run(panel, &change, &file, window, cx))
++                            .ok();
++                    })
++            };
++            menu.item(entry(
++                "Show Diff",
++                true,
++                |panel, change, file, window, cx| {
++                    panel.open_diff(change.clone(), Some(file.clone()), window, cx)
++                },
++            ))
++            .item(entry(
++                "Open File",
++                file.status != 'D',
++                |panel, _, file, window, cx| panel.open_file(file, window, cx),
++            ))
++            .separator()
++            .item(entry(
++                "Squash into Parent",
++                !change.immutable,
++                Self::squash_file,
++            ))
++            .item(entry(
++                "Move to Working Copy",
++                !change.immutable && !change.working_copy,
++                |panel, change, file, window, cx| {
++                    panel.move_file(change.revision(), "@", file, window, cx)
++                },
++            ))
++            .item(entry(
++                "Discard Changes",
++                !change.immutable,
++                Self::restore_file,
++            ))
++            .separator()
++            .item(entry("Copy Path", true, |_, _, file, _, cx| {
++                cx.write_to_clipboard(ClipboardItem::new_string(file.path.clone()))
++            }))
++        })
++    }
++
++    fn squash_file(
++        &mut self,
++        change: &Arc<Change>,
++        file: &ChangedFile,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let from = change.revision().to_string();
++        self.move_file(&from, &format!("{from}-"), file, window, cx);
++    }
++
++    fn move_file(
++        &mut self,
++        from: &str,
++        into: &str,
++        file: &ChangedFile,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        // Keeping the source avoids having to combine the descriptions when
++        // this was its last file.
++        let mut args = vec![
++            "squash".to_string(),
++            "--keep-emptied".into(),
++            format!("--from={from}"),
++            format!("--into={into}"),
++        ];
++        args.extend(filesets(file));
++        self.run(args, None, window, cx);
++    }
++
++    fn restore_file(
++        &mut self,
++        change: &Arc<Change>,
++        file: &ChangedFile,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let mut args = vec![
++            "restore".to_string(),
++            format!("--changes-in={}", change.revision()),
++        ];
++        args.extend(filesets(file));
++        self.run(
++            args,
++            Some("Discarded; Undo brings the changes back"),
++            window,
++            cx,
++        );
++    }
++
++    fn show_context_menu(
++        &mut self,
++        menu: Entity<ContextMenu>,
++        position: Point<Pixels>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        window.focus(&menu.focus_handle(cx), cx);
++        let subscription = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
++            this.context_menu.take();
++            cx.notify();
++        });
++        self.context_menu = Some(OpenContextMenu {
++            menu,
++            position,
++            _subscription: subscription,
++        });
++        cx.notify();
++    }
++
++    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
++        let Some(row) = self.rows.get(ix) else {
++            return div().into_any_element();
++        };
++        let item = ListItem::new(ix).height(row_height());
++        match row {
++            Row::Section(label) => item
++                .selectable(false)
++                .child(
++                    Label::new(label.clone())
++                        .size(LabelSize::Small)
++                        .color(Color::Muted),
++                )
++                .into_any_element(),
++            Row::Note(label) => item
++                .selectable(false)
++                .indent_level(2)
++                .child(
++                    Label::new(label.clone())
++                        .size(LabelSize::Small)
++                        .color(Color::Muted),
++                )
++                .into_any_element(),
++            Row::Graph(graph) => item
++                .selectable(false)
++                .child(graph_label(graph.clone(), Color::Muted, cx))
++                .into_any_element(),
++            Row::Group(change) => self.render_group(item, change, cx),
++            Row::File {
++                change,
++                file,
++                graph_width,
++            } => self.render_file(ix, item, change, file, *graph_width, cx),
++            Row::Change { graph, change } => self.render_change(item, graph, change, cx),
++            Row::Operation(operation) => self.render_operation(ix, item, operation, cx),
++        }
++    }
++
++    fn render_group(
++        &self,
++        item: ListItem,
++        change: &Arc<Change>,
++        cx: &mut Context<Self>,
++    ) -> AnyElement {
++        let count = self
++            .state
++            .files
++            .get(&change.commit_id)
++            .map_or(0, |files| files.len());
++        let label = if change.working_copy {
++            "Working copy"
++        } else {
++            "Parent"
++        };
++        let can_squash = change.working_copy
++            && count > 0
++            && self
++                .state
++                .working_copy
++                .get(1)
++                .is_some_and(|parent| !parent.immutable);
++        item.toggle(!self.collapsed_groups.contains(&change.change_id))
++            .always_show_disclosure_icon(true)
++            .on_toggle(cx.listener({
++                let change = change.clone();
++                move |this, _, _, cx| this.toggle_group(&change, cx)
++            }))
++            .on_click(cx.listener({
++                let change = change.clone();
++                move |this, _, _, cx| this.toggle_group(&change, cx)
++            }))
++            .on_secondary_mouse_down(self.change_menu_listener(change, cx))
++            .tooltip(change_tooltip(change))
++            .child(
++                h_flex()
++                    .gap_1p5()
++                    .min_w_0()
++                    .child(Label::new(label).size(LabelSize::Small))
++                    .child(change_id_label(change, cx))
++                    .child(description_label(change)),
++            )
++            .end_slot(
++                h_flex()
++                    .gap_0p5()
++                    .when(can_squash, |slot| {
++                        slot.child(
++                            IconButton::new("squash", IconName::ArrowDown)
++                                .icon_size(IconSize::Small)
++                                .tooltip(Tooltip::text("Squash into parent"))
++                                .on_click(cx.listener(|this, _, window, cx| {
++                                    this.squash("@".into(), None, window, cx)
++                                })),
++                        )
++                    })
++                    .when(count > 0, |slot| {
++                        let change = change.clone();
++                        slot.child(
++                            IconButton::new(
++                                SharedString::from(format!("diff-{}", change.commit_id)),
++                                IconName::Diff,
++                            )
++                            .icon_size(IconSize::Small)
++                            .tooltip(Tooltip::text("Show diff"))
++                            .on_click(cx.listener(
++                                move |this, _, window, cx| {
++                                    this.open_diff(change.clone(), None, window, cx)
++                                },
++                            )),
++                        )
++                        .child(
++                            Label::new(count.to_string())
++                                .size(LabelSize::Small)
++                                .color(Color::Muted),
++                        )
++                    }),
++            )
++            .into_any_element()
++    }
++
++    fn render_file(
++        &self,
++        ix: usize,
++        item: ListItem,
++        change: &Arc<Change>,
++        file: &ChangedFile,
++        graph_width: usize,
++        cx: &mut Context<Self>,
++    ) -> AnyElement {
++        let (directory, name) = match file.path.rsplit_once('/') {
++            Some((directory, name)) => (Some(directory.to_string()), name.to_string()),
++            None => (None, file.path.clone()),
++        };
++        let status_color = match file.status {
++            _ if file.conflict => Color::Conflict,
++            'A' | 'C' => Color::Created,
++            'D' => Color::Deleted,
++            _ => Color::Modified,
++        };
++        let tooltip = if file.source_path == file.path {
++            file.path.clone()
++        } else {
++            format!("{} → {}", file.source_path, file.path)
++        };
++        item.indent_level(graph_width.div_ceil(2) + 1)
++            .on_click(cx.listener({
++                let (change, file) = (change.clone(), file.clone());
++                move |this, _, window, cx| {
++                    this.open_diff(change.clone(), Some(file.clone()), window, cx)
++                }
++            }))
++            .on_secondary_mouse_down(cx.listener({
++                let (change, file) = (change.clone(), file.clone());
++                move |this, event: &MouseDownEvent, window, cx| {
++                    cx.stop_propagation();
++                    let menu = this.file_menu(&change, &file, window, cx);
++                    this.show_context_menu(menu, event.position, window, cx);
++                }
++            }))
++            .tooltip(Tooltip::text(tooltip))
++            .child(
++                h_flex()
++                    .gap_1p5()
++                    .min_w_0()
++                    .child(
++                        Label::new(if file.conflict {
++                            "!".to_string()
++                        } else {
++                            file.status.to_string()
++                        })
++                        .size(LabelSize::Small)
++                        .color(status_color)
++                        .buffer_font(cx),
++                    )
++                    .child(
++                        Label::new(name)
++                            .size(LabelSize::Small)
++                            .single_line()
++                            .when(file.status == 'D', |label| label.strikethrough()),
++                    )
++                    .children(directory.map(|directory| {
++                        Label::new(directory)
++                            .size(LabelSize::XSmall)
++                            .color(Color::Muted)
++                            .truncate()
++                    })),
++            )
++            .when(!change.immutable, |item| {
++                item.end_slot_on_hover(
++                    h_flex()
++                        .gap_0p5()
++                        .when(file.status != 'D', |slot| {
++                            let file = file.clone();
++                            slot.child(
++                                IconButton::new(("open", ix), IconName::File)
++                                    .icon_size(IconSize::Small)
++                                    .tooltip(Tooltip::text("Open file"))
++                                    .on_click(cx.listener(move |this, _, window, cx| {
++                                        this.open_file(&file, window, cx)
++                                    })),
++                            )
++                        })
++                        .child(
++                            IconButton::new(("squash-file", ix), IconName::ArrowDown)
++                                .icon_size(IconSize::Small)
++                                .tooltip(Tooltip::text("Squash into parent"))
++                                .on_click(cx.listener({
++                                    let (change, file) = (change.clone(), file.clone());
++                                    move |this, _, window, cx| {
++                                        this.squash_file(&change, &file, window, cx)
++                                    }
++                                })),
++                        )
++                        .child(
++                            IconButton::new(("discard", ix), IconName::Undo)
++                                .icon_size(IconSize::Small)
++                                .tooltip(Tooltip::text("Discard changes"))
++                                .on_click(cx.listener({
++                                    let (change, file) = (change.clone(), file.clone());
++                                    move |this, _, window, cx| {
++                                        this.restore_file(&change, &file, window, cx)
++                                    }
++                                })),
++                        ),
++                )
++            })
++            .into_any_element()
++    }
++
++    fn render_change(
++        &self,
++        item: ListItem,
++        graph: &SharedString,
++        change: &Arc<Change>,
++        cx: &mut Context<Self>,
++    ) -> AnyElement {
++        let graph_color = if change.working_copy {
++            Color::Accent
++        } else {
++            Color::Muted
++        };
++        item.on_click(cx.listener({
++            let change = change.clone();
++            move |this, _, _, cx| this.toggle_expanded(&change, cx)
++        }))
++        .on_secondary_mouse_down(self.change_menu_listener(change, cx))
++        .tooltip(change_tooltip(change))
++        .child(
++            h_flex()
++                .gap_1p5()
++                .min_w_0()
++                .child(graph_label(graph.clone(), graph_color, cx))
++                .child(change_id_label(change, cx))
++                .when(change.conflict, |row| {
++                    row.child(
++                        Icon::new(IconName::Warning)
++                            .size(IconSize::XSmall)
++                            .color(Color::Conflict),
++                    )
++                })
++                .when(!change.bookmarks.is_empty(), |row| {
++                    row.child(
++                        Label::new(change.bookmarks.clone())
++                            .size(LabelSize::Small)
++                            .color(Color::Accent)
++                            .single_line(),
++                    )
++                })
++                .child(description_label(change)),
++        )
++        .into_any_element()
++    }
++
++    fn render_operation(
++        &self,
++        ix: usize,
++        item: ListItem,
++        operation: &Operation,
++        cx: &mut Context<Self>,
++    ) -> AnyElement {
++        item.selectable(false)
++            .tooltip(Tooltip::text(format!(
++                "{} ({})",
++                operation.description, operation.id
++            )))
++            .child(
++                h_flex()
++                    .gap_1p5()
++                    .min_w_0()
++                    .child(graph_label(
++                        if operation.current { "@" } else { "○" }.into(),
++                        if operation.current {
++                            Color::Accent
++                        } else {
++                            Color::Muted
++                        },
++                        cx,
++                    ))
++                    .child(
++                        Label::new(operation.description.clone())
++                            .size(LabelSize::Small)
++                            .truncate(),
++                    )
++                    .child(
++                        Label::new(operation.age.clone())
++                            .size(LabelSize::XSmall)
++                            .color(Color::Muted)
++                            .single_line(),
++                    ),
++            )
++            .when(!operation.current, |item| {
++                let id = operation.id.clone();
++                item.end_slot_on_hover(
++                    IconButton::new(("restore-operation", ix), IconName::RotateCcw)
++                        .icon_size(IconSize::Small)
++                        .tooltip(Tooltip::text("Restore the repository to this operation"))
++                        .on_click(cx.listener(move |this, _, window, cx| {
++                            this.run(
++                                ["op", "restore", id.as_str()],
++                                Some("Restored; Undo goes back"),
++                                window,
++                                cx,
++                            )
++                        })),
++                )
++            })
++            .into_any_element()
++    }
++
++    fn change_menu_listener(
++        &self,
++        change: &Arc<Change>,
++        cx: &mut Context<Self>,
++    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
++        let change = change.clone();
++        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
++            cx.stop_propagation();
++            let menu = this.change_menu(&change, window, cx);
++            this.show_context_menu(menu, event.position, window, cx);
++        })
++    }
++
++    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
++        let operations = self.view == View::Operations;
++        let disabled = self.running;
++        h_flex()
++            .px_2()
++            .py_1()
++            .justify_between()
++            .border_b_1()
++            .border_color(cx.theme().colors().border_variant)
++            .child(
++                h_flex()
++                    .gap_1()
++                    .child(Label::new("Jujutsu").size(LabelSize::Small))
++                    .when(self.running, |header| {
++                        header.child(
++                            Label::new("running…")
++                                .size(LabelSize::XSmall)
++                                .color(Color::Muted),
++                        )
++                    }),
++            )
++            .child(
++                h_flex()
++                    .gap_0p5()
++                    .child(
++                        IconButton::new("new-change", IconName::Plus)
++                            .icon_size(IconSize::Small)
++                            .disabled(disabled)
++                            .tooltip(Tooltip::for_action_title("New change", &New))
++                            .on_click(cx.listener(|this, _, window, cx| {
++                                this.run(["new"], None, window, cx)
++                            })),
++                    )
++                    .child(
++                        IconButton::new("undo", IconName::Undo)
++                            .icon_size(IconSize::Small)
++                            .disabled(disabled)
++                            .tooltip(Tooltip::for_action_title("Undo last operation", &Undo))
++                            .on_click(cx.listener(|this, _, window, cx| {
++                                this.run(["undo"], Some("Undid the last operation"), window, cx)
++                            })),
++                    )
++                    .child(
++                        IconButton::new("operations", IconName::HistoryRerun)
++                            .icon_size(IconSize::Small)
++                            .toggle_state(operations)
++                            .tooltip(Tooltip::text("Operation log"))
++                            .on_click(cx.listener(move |this, _, _, cx| {
++                                this.set_view(
++                                    if operations {
++                                        View::Changes
++                                    } else {
++                                        View::Operations
++                                    },
++                                    cx,
++                                )
++                            })),
++                    )
++                    .child(
++                        IconButton::new("refresh", IconName::RotateCw)
++                            .icon_size(IconSize::Small)
++                            .tooltip(Tooltip::for_action_title("Refresh", &Refresh))
++                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
++                    )
++                    .child(
++                        PopoverMenu::new("jj-panel-menu")
++                            .trigger(
++                                IconButton::new("more", IconName::Ellipsis)
++                                    .icon_size(IconSize::Small),
++                            )
++                            .anchor(Anchor::TopRight)
++                            .menu(|window, cx| {
++                                Some(ContextMenu::build(window, cx, |menu, _, _| {
++                                    menu.action("Fetch", Box::new(Fetch))
++                                        .action("Push Tracked Bookmarks", Box::new(Push))
++                                        .separator()
++                                        .action("Squash into Parent", Box::new(Squash))
++                                        .action("Absorb into Ancestors", Box::new(Absorb))
++                                        .action("Show Working Copy Diff", Box::new(ShowDiff))
++                                        .separator()
++                                        .action("Undo", Box::new(Undo))
++                                        .action("Redo", Box::new(Redo))
++                                }))
++                            }),
++                    ),
++            )
++    }
++
++    fn render_message_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
++        v_flex()
++            .key_context("JjDescription")
++            .p_2()
++            .gap_1p5()
++            .border_b_1()
++            .border_color(cx.theme().colors().border_variant)
++            .child(
++                div()
++                    .p_1p5()
++                    .rounded_sm()
++                    .border_1()
++                    .border_color(cx.theme().colors().border)
++                    .bg(cx.theme().colors().editor_background)
++                    .child(self.message_editor.clone()),
++            )
++            .child(
++                h_flex()
++                    .gap_1()
++                    .justify_end()
++                    .child(
++                        Button::new("describe", "Describe")
++                            .label_size(LabelSize::Small)
++                            .disabled(self.running)
++                            .tooltip(Tooltip::for_action_title(
++                                "Set the description of this change",
++                                &Describe,
++                            ))
++                            .on_click(cx.listener(|this, _, window, cx| {
++                                this.describe_working_copy(false, window, cx)
++                            })),
++                    )
++                    .child(
++                        Button::new("commit", "Commit")
++                            .label_size(LabelSize::Small)
++                            .style(ButtonStyle::Filled)
++                            .disabled(self.running)
++                            .tooltip(Tooltip::for_action_title(
++                                "Describe this change and start a new one",
++                                &Commit,
++                            ))
++                            .on_click(cx.listener(|this, _, window, cx| {
++                                this.describe_working_copy(true, window, cx)
++                            })),
++                    ),
++            )
++    }
++
++    fn render_revset_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
++        div()
++            .key_context("JjRevset")
++            .px_2()
++            .py_1()
++            .border_b_1()
++            .border_color(cx.theme().colors().border_variant)
++            .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.apply_revset(cx)))
++            .child(self.revset_editor.clone())
++    }
++
++    fn render_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
++        let message = if !self.project.read(cx).is_local() {
++            "The Jujutsu panel only works in local projects."
++        } else if self.loaded {
++            "No Jujutsu repository in this project."
++        } else {
++            "Loading…"
++        };
++        let can_initialize = self.loaded && !self.worktree_directories(cx).is_empty();
++        v_flex()
++            .flex_1()
++            .p_4()
++            .gap_2()
++            .items_center()
++            .justify_center()
++            .child(Label::new(message).color(Color::Muted))
++            .when(can_initialize, |empty| {
++                empty.child(
++                    Button::new("init", "Initialize Repository")
++                        .style(ButtonStyle::Filled)
++                        .on_click(cx.listener(|this, _, window, cx| this.initialize(window, cx))),
++                )
++            })
++            .into_any_element()
++    }
++
++    fn initialize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let Some(directory) = self.worktree_directories(cx).into_iter().next() else {
++            return;
++        };
++        let initialize = cx.background_spawn(async move { Repo::initialize(&directory).await });
++        cx.spawn(async move |this, cx| {
++            initialize.await?;
++            this.update(cx, |this, cx| this.refresh(cx))
++        })
++        .detach_and_notify_err(self.workspace.clone(), window, cx);
++    }
++}
++
++async fn load_state(
++    directories: Vec<PathBuf>,
++    revset: Option<String>,
++    expanded: HashSet<String>,
++    view: View,
++) -> Result<RepoState> {
++    let mut repo = None;
++    for directory in &directories {
++        repo = Repo::discover(directory).await?;
++        if repo.is_some() {
++            break;
++        }
++    }
++    let Some(repo) = repo else {
++        return Ok(RepoState::default());
++    };
++    repo.snapshot().await?;
++    let working_copy = repo.working_copy().await?;
++    let log = repo
++        .log(revset.as_deref())
++        .await
++        .context("failed to load the log")?;
++    let mut commit_ids: Vec<String> = working_copy
++        .iter()
++        .map(|change| change.commit_id.clone())
++        .collect();
++    commit_ids.extend(log.iter().filter_map(|line| match line {
++        LogLine::Change { change, .. } if expanded.contains(&change.change_id) => {
++            Some(change.commit_id.clone())
++        }
++        _ => None,
++    }));
++    let files = repo.changed_files(&commit_ids).await?;
++    let operations = match view {
++        View::Operations => repo.operations().await?,
++        View::Changes => Vec::new(),
++    };
++    Ok(RepoState {
++        repo: Some(repo),
++        working_copy,
++        log,
++        files,
++        operations,
++    })
++}
++
++async fn historic_buffer(
++    text: String,
++    path: &RepoPath,
++    is_deleted: bool,
++    project: &Entity<Project>,
++    cx: &mut AsyncWindowContext,
++) -> Result<Entity<language::Buffer>> {
++    let (languages, worktree_id) = project.read_with(cx, |project, cx| {
++        let worktree = project.visible_worktrees(cx).next();
++        (
++            project.languages().clone(),
++            worktree.map(|worktree| worktree.read(cx).id()),
++        )
++    });
++    let display_name = path
++        .as_std_path()
++        .file_name()
++        .map(|name| name.to_string_lossy().into_owned())
++        .unwrap_or_default();
++    let blob = Arc::new(GitBlob {
++        path: path.clone(),
++        worktree_id: worktree_id.context("the project has no folders")?,
++        is_deleted,
++        is_binary: false,
++        display_name,
++    });
++    let buffer = build_buffer(text, blob, &languages, cx).await?;
++    buffer.update(cx, |buffer, cx| {
++        buffer.set_capability(Capability::ReadOnly, cx)
++    });
++    Ok(buffer)
++}
++
++/// Both sides of a rename have to move together.
++fn filesets(file: &ChangedFile) -> Vec<String> {
++    let mut filesets = vec![fileset(&file.path)];
++    if file.status == 'R' {
++        filesets.push(fileset(&file.source_path));
++    }
++    filesets
++}
++
++fn row_height() -> gpui::DefiniteLength {
++    rems(1.5).into()
++}
++
++fn graph_label(graph: SharedString, color: Color, cx: &App) -> Label {
++    Label::new(graph)
++        .size(LabelSize::Small)
++        .color(color)
++        .single_line()
++        .buffer_font(cx)
++}
++
++fn change_id_label(change: &Change, cx: &App) -> impl IntoElement {
++    h_flex()
++        .flex_none()
++        .child(
++            Label::new(change.id_prefix.clone())
++                .size(LabelSize::Small)
++                .color(if change.divergent {
++                    Color::Error
++                } else {
++                    Color::Accent
++                })
++                .buffer_font(cx),
++        )
++        .child(
++            Label::new(change.id_rest.clone())
++                .size(LabelSize::Small)
++                .color(Color::Muted)
++                .buffer_font(cx),
++        )
++}
++
++fn description_label(change: &Change) -> Label {
++    let (text, color) = match (change.title(), change.empty) {
++        ("", true) => ("(empty)".to_string(), Color::Muted),
++        ("", false) => ("(no description)".to_string(), Color::Muted),
++        (title, true) => (format!("(empty) {title}"), Color::Muted),
++        (title, false) => (title.to_string(), Color::Default),
++    };
++    Label::new(text)
++        .size(LabelSize::Small)
++        .color(color)
++        .truncate()
++}
++
++fn change_tooltip(change: &Change) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
++    let description = if change.description.is_empty() {
++        "(no description)"
++    } else {
++        change.description.trim_end()
++    };
++    let commit_id = change.commit_id.get(..12).unwrap_or(&change.commit_id);
++    Tooltip::text(format!(
++        "{description}\n\n{}, {}\ncommit {commit_id}{}",
++        change.author,
++        change.age,
++        if change.immutable { " (immutable)" } else { "" },
++    ))
++}
++
++impl EventEmitter<PanelEvent> for JjPanel {}
++
++impl Focusable for JjPanel {
++    fn focus_handle(&self, _: &App) -> FocusHandle {
++        self.focus_handle.clone()
++    }
++}
++
++impl Panel for JjPanel {
++    fn persistent_name() -> &'static str {
++        "JjPanel"
++    }
++
++    fn panel_key() -> &'static str {
++        PANEL_KEY
++    }
++
++    // The panel stands in for the Git panel, so it shares its place.
++    fn position(&self, _: &Window, cx: &App) -> DockPosition {
++        GitPanelSettings::get_global(cx).dock
++    }
++
++    fn position_is_valid(&self, position: DockPosition) -> bool {
++        matches!(position, DockPosition::Left | DockPosition::Right)
++    }
++
++    fn set_position(&mut self, position: DockPosition, _: &mut Window, cx: &mut Context<Self>) {
++        settings::update_settings_file(self.fs.clone(), cx, move |settings, _| {
++            settings.git_panel.get_or_insert_default().dock = Some(position.into())
++        });
++    }
++
++    fn default_size(&self, _: &Window, cx: &App) -> Pixels {
++        GitPanelSettings::get_global(cx).default_width
++    }
++
++    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
++        Some(IconName::GitGraph)
++    }
++
++    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
++        Some("Jujutsu Panel")
++    }
++
++    fn toggle_action(&self) -> Box<dyn gpui::Action> {
++        Box::new(ToggleFocus)
++    }
++
++    /// Nothing runs while the panel is hidden.
++    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
++        self.active = active;
++        if active && self.stale {
++            self.refresh(cx);
++        }
++    }
++
++    fn activation_priority(&self) -> u32 {
++        4
++    }
++}
++
++impl Render for JjPanel {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        self.sync_message_editor(window, cx);
++        let has_repo = self.state.repo.is_some();
++        v_flex()
++            .key_context("JjPanel")
++            .track_focus(&self.focus_handle)
++            .size_full()
++            .overflow_hidden()
++            .bg(cx.theme().colors().panel_background)
++            .when(has_repo, |panel| panel.child(self.render_header(cx)))
++            .children(self.error.clone().map(|error| {
++                div()
++                    .p_2()
++                    .child(Label::new(error).size(LabelSize::Small).color(Color::Error))
++            }))
++            .when(!has_repo && self.error.is_none(), |panel| {
++                panel.child(self.render_empty_state(cx))
++            })
++            .when(has_repo, |panel| {
++                panel
++                    .when(self.view == View::Changes, |panel| {
++                        panel
++                            .child(self.render_message_editor(cx))
++                            .child(self.render_revset_editor(cx))
++                    })
++                    .child(
++                        div()
++                            .flex_1()
++                            .min_h_0()
++                            .child(
++                                uniform_list(
++                                    "jj-rows",
++                                    self.rows.len(),
++                                    cx.processor(|this, range: Range<usize>, _, cx| {
++                                        range.map(|ix| this.render_row(ix, cx)).collect()
++                                    }),
++                                )
++                                .size_full()
++                                .track_scroll(&self.scroll_handle),
++                            )
++                            .vertical_scrollbar_for(&self.scroll_handle, window, cx),
++                    )
++            })
++            .children(self.context_menu.as_ref().map(|context_menu| {
++                deferred(
++                    anchored()
++                        .position(context_menu.position)
++                        .anchor(Anchor::TopLeft)
++                        .child(context_menu.menu.clone()),
++                )
++                .with_priority(1)
++            }))
++    }
++}
++
++/// Asks for one piece of text.
++struct JjPromptModal {
++    title: SharedString,
++    editor: Entity<Editor>,
++    on_confirm: Option<Box<dyn FnOnce(String, &mut Window, &mut App)>>,
++}
++
++impl JjPromptModal {
++    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
++        let text = self.editor.read(cx).text(cx);
++        if let Some(on_confirm) = self.on_confirm.take() {
++            window.defer(cx, move |window, cx| on_confirm(text, window, cx));
++        }
++        cx.emit(DismissEvent);
++    }
++
++    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
++        cx.emit(DismissEvent);
++    }
++}
++
++impl EventEmitter<DismissEvent> for JjPromptModal {}
++impl ModalView for JjPromptModal {}
++impl Focusable for JjPromptModal {
++    fn focus_handle(&self, cx: &App) -> FocusHandle {
++        self.editor.focus_handle(cx)
++    }
++}
++
++impl Render for JjPromptModal {
++    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        v_flex()
++            .key_context("JjPromptModal")
++            .on_action(cx.listener(Self::confirm))
++            .on_action(cx.listener(Self::cancel))
++            .elevation_2(cx)
++            .w(rems(34.))
++            .p_3()
++            .gap_2()
++            .child(Headline::new(self.title.clone()).size(HeadlineSize::XSmall))
++            .child(self.editor.clone())
++            .child(
++                h_flex().justify_end().child(
++                    Button::new("confirm", "Save")
++                        .style(ButtonStyle::Filled)
++                        .on_click(cx.listener(|this, _, window, cx| {
++                            this.confirm(&menu::Confirm, window, cx)
++                        })),
++                ),
++            )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use gpui::{TestAppContext, VisualTestContext};
++    use settings::SettingsStore;
++    use std::path::Path;
++    use workspace::MultiWorkspace;
++
++    /// Returns false when jj isn't installed.
++    fn jj(directory: &Path, args: &[&str]) -> bool {
++        let output = match util::command::new_std_command("jj")
++            .current_dir(directory)
++            .args([
++                "--config=user.name=Test",
++                "--config=user.email=test@example.com",
++            ])
++            .args(args)
++            .output()
++        {
++            Ok(output) => output,
++            Err(_) => return false,
++        };
++        assert!(output.status.success(), "jj {args:?}: {output:?}");
++        true
++    }
++
++    async fn wait_until(
++        panel: &Entity<JjPanel>,
++        cx: &mut VisualTestContext,
++        condition: impl Fn(&JjPanel) -> bool,
++    ) {
++        for _ in 0..500 {
++            cx.executor().advance_clock(REFRESH_DEBOUNCE);
++            cx.run_until_parked();
++            if panel.read_with(cx, |panel, _| {
++                assert_eq!(panel.error, None);
++                !panel.running && condition(panel)
++            }) {
++                return;
++            }
++            std::thread::sleep(Duration::from_millis(20));
++        }
++        panic!("timed out");
++    }
++
++    #[gpui::test]
++    async fn test_panel_with_a_real_repository(cx: &mut TestAppContext) {
++        cx.executor().allow_parking();
++        let directory = util::test::TempTree::new(serde_json::json!({
++            "src": { "a.txt": "one\ntwo\n" }
++        }));
++        let root = directory.path().to_path_buf();
++        if !jj(&root, &["git", "init", "--colocate"]) {
++            return;
++        }
++        jj(&root, &["commit", "-m", "first"]);
++        std::fs::write(root.join("src/a.txt"), "one\nchanged\n").unwrap();
++        std::fs::write(root.join("new.txt"), "new\n").unwrap();
++
++        cx.update(|cx| {
++            let settings_store = SettingsStore::test(cx);
++            cx.set_global(settings_store);
++            theme_settings::init(theme::LoadThemes::JustBase, cx);
++            language_model::init(cx);
++            editor::init(cx);
++            crate::init(cx);
++        });
++        let fs = fs::RealFs::new(None, cx.executor());
++        let project = Project::test(fs, [root.as_path()], cx).await;
++        let (multi_workspace, cx) =
++            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
++        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
++        let panel = workspace.update_in(cx, |workspace, window, cx| {
++            let panel = JjPanel::new(workspace, window, cx);
++            workspace.add_panel(panel.clone(), window, cx);
++            workspace.open_panel::<JjPanel>(window, cx);
++            panel
++        });
++
++        wait_until(&panel, cx, |panel| panel.state.working_copy.len() == 2).await;
++        panel.read_with(cx, |panel, _| {
++            let change = &panel.state.working_copy[0];
++            assert!(change.working_copy);
++            let files = &panel.state.files[&change.commit_id];
++            let files: Vec<_> = files.iter().map(|f| (f.status, f.path.as_str())).collect();
++            assert_eq!(files, [('A', "new.txt"), ('M', "src/a.txt")]);
++            assert_eq!(panel.state.working_copy[1].title(), "first");
++        });
++
++        // Actions reach the panel through the workspace.
++        panel.update_in(cx, |panel, window, cx| {
++            panel
++                .message_editor
++                .update(cx, |editor, cx| editor.set_text("second", window, cx));
++        });
++        workspace.update_in(cx, |_, window, cx| {
++            window.dispatch_action(Box::new(Describe), cx)
++        });
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[0].title() == "second"
++        })
++        .await;
++
++        workspace.update_in(cx, |_, window, cx| {
++            window.dispatch_action(Box::new(ShowDiff), cx)
++        });
++        for _ in 0..500 {
++            cx.run_until_parked();
++            if workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).is_some()) {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(20));
++        }
++        workspace.read_with(cx, |workspace, cx| {
++            let item = workspace.active_item(cx).expect("no diff was opened");
++            assert!(item.tab_content_text(0, cx).ends_with("second"));
++        });
++
++        // Menus and expanded changes render.
++        let (change, file) = panel.read_with(cx, |panel, _| {
++            let change = panel.state.working_copy[0].clone();
++            let file = panel.state.files[&change.commit_id][0].clone();
++            (change, file)
++        });
++        panel.update_in(cx, |panel, window, cx| {
++            panel.toggle_expanded(&change, cx);
++            let menu = panel.file_menu(&change, &file, window, cx);
++            panel.show_context_menu(menu, Point::default(), window, cx);
++        });
++        cx.run_until_parked();
++        panel.update_in(cx, |panel, window, cx| {
++            let menu = panel.change_menu(&change, window, cx);
++            panel.show_context_menu(menu, Point::default(), window, cx);
++        });
++        cx.run_until_parked();
++
++        // Both changes are described, so this needs a combined description.
++        workspace.update_in(cx, |_, window, cx| {
++            window.dispatch_action(Box::new(Squash), cx)
++        });
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[1].description == "first\n\nsecond\n"
++        })
++        .await;
++
++        workspace.update_in(cx, |_, window, cx| {
++            window.dispatch_action(Box::new(Undo), cx)
++        });
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[1].title() == "first"
++                && panel.state.working_copy[0].title() == "second"
++        })
++        .await;
++
++        panel.update(cx, |panel, cx| panel.set_view(View::Operations, cx));
++        wait_until(&panel, cx, |panel| !panel.state.operations.is_empty()).await;
++    }
++}
+diff --git a/crates/git_ui/src/multi_diff_view.rs b/crates/git_ui/src/multi_diff_view.rs
+index 15f296a..239969a 100644
+--- a/crates/git_ui/src/multi_diff_view.rs
++++ b/crates/git_ui/src/multi_diff_view.rs
+@@ -30,6 +30,7 @@ use workspace::{
+ pub struct MultiDiffView {
+     editor: Entity<SplittableEditor>,
+     file_count: usize,
++    custom_title: Option<SharedString>,
+     _editor_event_subscription: Subscription,
+     _buffer_language_subscription: Subscription,
+ }
+@@ -200,6 +201,74 @@ impl MultiDiffView {
+         })
+     }
+ 
++    /// Opens a tab with diffs that are already computed. The given base texts
++    /// keep them up to date while the buffers are edited.
++    pub(crate) fn show(
++        title: SharedString,
++        entries: Vec<(Arc<RelPath>, Entity<Buffer>, Entity<BufferDiff>, Arc<str>)>,
++        workspace: &mut Workspace,
++        window: &mut Window,
++        cx: &mut Context<Workspace>,
++    ) {
++        let context_lines = multibuffer_context_lines(cx);
++        let file_count = entries.len();
++        let multibuffer = cx.new(|cx| {
++            let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
++            multibuffer.set_all_diff_hunks_expanded(cx);
++            multibuffer
++        });
++        for (ix, (path, buffer, diff, _)) in entries.iter().enumerate() {
++            let snapshot = buffer.read(cx).snapshot();
++            let ranges = diff
++                .read(cx)
++                .snapshot(cx)
++                .hunks(&snapshot)
++                .map(|hunk| hunk.buffer_range.to_point(&snapshot))
++                .collect::<Vec<_>>();
++            multibuffer.update(cx, |multibuffer, cx| {
++                multibuffer.set_excerpts_for_path(
++                    PathKey::with_sort_prefix(ix as u64, path.clone()),
++                    buffer.clone(),
++                    ranges,
++                    context_lines,
++                    cx,
++                );
++                multibuffer.add_diff(diff.clone(), cx);
++            });
++        }
++        let project = workspace.project().clone();
++        let workspace_handle = cx.entity();
++        let view = cx.new(|cx| {
++            for (_, buffer, diff, base_text) in entries {
++                let mut update = Task::ready(());
++                cx.subscribe(&buffer, move |_, buffer, event, cx| {
++                    if let language::BufferEvent::Edited { .. } = event {
++                        let snapshot = buffer.read(cx).text_snapshot();
++                        let new_update = diff.update(cx, |diff, cx| {
++                            diff.set_base_text(Some(base_text.clone()), snapshot, cx)
++                        });
++                        // Cancels the update for the previous edit.
++                        drop(std::mem::replace(&mut update, new_update));
++                    }
++                })
++                .detach();
++            }
++            let mut view = Self::new(
++                multibuffer,
++                project,
++                file_count,
++                window,
++                workspace_handle,
++                cx,
++            );
++            view.custom_title = Some(title);
++            view
++        });
++        workspace.active_pane().clone().update(cx, |pane, cx| {
++            pane.add_item(Box::new(view), true, true, None, window, cx);
++        });
++    }
++
+     fn new(
+         multibuffer: Entity<MultiBuffer>,
+         project: Entity<Project>,
+@@ -253,12 +322,16 @@ impl MultiDiffView {
+         Self {
+             editor,
+             file_count,
++            custom_title: None,
+             _editor_event_subscription: editor_event_subscription,
+             _buffer_language_subscription: buffer_language_subscription,
+         }
+     }
+ 
+     fn title(&self) -> SharedString {
++        if let Some(title) = &self.custom_title {
++            return title.clone();
++        }
+         let suffix = if self.file_count == 1 {
+             "1 file".to_string()
+         } else {
+diff --git a/crates/zed/src/zed.rs b/crates/zed/src/zed.rs
+index 944a11c..c8c5444 100644
+--- a/crates/zed/src/zed.rs
++++ b/crates/zed/src/zed.rs
+@@ -34,6 +34,7 @@ use futures::{StreamExt, channel::mpsc, select_biased};
+ use git_ui::branch_diff::BranchDiffToolbar;
+ use git_ui::commit_view::CommitViewToolbar;
+ use git_ui::git_panel::GitPanel;
++use git_ui::jj_panel::JjPanel;
+ use git_ui::project_diff::ProjectDiffToolbar;
+ use git_ui::solo_diff_view::{SoloDiffGitToolbar, SoloDiffStyleToolbar};
+ use git_ui::staged_diff::StagedDiffToolbar;
+@@ -777,6 +778,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
+         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
+         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
+         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
++        let jj_panel = JjPanel::load(workspace_handle.clone(), cx.clone());
+         let channels_panel =
+             collab_ui::collab_panel::CollabPanel::load(workspace_handle.clone(), cx.clone());
+         let debug_panel = DebugPanel::load(workspace_handle.clone(), cx);
+@@ -801,6 +803,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
+             add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
+             add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
+             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
++            add_panel_when_ready(jj_panel, workspace_handle.clone(), cx.clone()),
+             add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
+             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
+             initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
+diff --git a/crates/zed/src/zed/app_menus.rs b/crates/zed/src/zed/app_menus.rs
+index aff790d..f44b626 100644
+--- a/crates/zed/src/zed/app_menus.rs
++++ b/crates/zed/src/zed/app_menus.rs
+@@ -4,7 +4,7 @@ use project::DisableAiSettings;
+ use release_channel::ReleaseChannel;
+ use settings::Settings;
+ use terminal_view::terminal_panel;
+-use zed_actions::{Quit, assistant, debug_panel, dev, git_panel, project_panel};
++use zed_actions::{Quit, assistant, debug_panel, dev, project_panel};
+ 
+ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
+     let mut view_items = vec![
+@@ -52,7 +52,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
+     }
+ 
+     view_items.extend([
+-        MenuItem::action("Git Panel", git_panel::ToggleFocus),
++        MenuItem::action("Jujutsu Panel", git_ui::jj_panel::ToggleFocus),
+         MenuItem::separator(),
+         MenuItem::action("Diagnostics", diagnostics::Deploy),
+         MenuItem::separator(),

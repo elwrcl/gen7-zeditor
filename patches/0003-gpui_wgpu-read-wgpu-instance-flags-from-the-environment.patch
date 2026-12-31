@@ -1,5 +1,5 @@
 diff --git a/crates/gpui_wgpu/src/wgpu_context.rs b/crates/gpui_wgpu/src/wgpu_context.rs
-index 37e9a0a..c0adf71 100644
+index b78fab5..df78205 100644
 --- a/crates/gpui_wgpu/src/wgpu_context.rs
 +++ b/crates/gpui_wgpu/src/wgpu_context.rs
 @@ -492,7 +492,9 @@ impl WgpuContext {

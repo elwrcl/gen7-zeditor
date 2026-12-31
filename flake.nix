@@ -21,16 +21,40 @@
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
 
-      patches = [
-        ./patches/0001-gpui_wgpu-skip-redundant-fragment-work.patch
-        ./patches/0002-gpui_linux-start-frames-before-the-compositor-callback.patch
-        ./patches/0003-gpui_wgpu-read-wgpu-instance-flags-from-the-environment.patch
+      # GPUI lives in its own repository (zed-industries/gpui) and reaches the
+      # build as vendored crates, so these don't apply to Zed's source tree.
+      gpuiPatches = [
+        {
+          crate = "gpui_wgpu";
+          patch = ./patches/0001-gpui_wgpu-skip-redundant-fragment-work.patch;
+        }
+        {
+          crate = "gpui_linux";
+          patch = ./patches/0002-gpui_linux-start-frames-before-the-compositor-callback.patch;
+        }
+        {
+          crate = "gpui_wgpu";
+          patch = ./patches/0003-gpui_wgpu-read-wgpu-instance-flags-from-the-environment.patch;
+        }
       ];
+
+      zedPatches = [ ./patches/0004-git_ui-add-a-jujutsu-panel.patch ];
 
       patchZed =
         zed-editor:
         (zed-editor.override { buildRemoteServer = false; }).overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ patches;
+          patches = (old.patches or [ ]) ++ zedPatches;
+          # -p3 strips a/crates/<crate>/; vendored crates sit in
+          # <source>/<crate>-<version>/.
+          postPatch =
+            (old.postPatch or "")
+            + lib.concatMapStrings (
+              { crate, patch }:
+              ''
+                echo "applying ${baseNameOf patch} to vendored ${crate}"
+                patch -p3 -d "$cargoDepsCopy"/*/${crate}-[0-9]* < ${patch}
+              ''
+            ) gpuiPatches;
           # The upstream test suite roughly doubles an already long build.
           doCheck = false;
           meta = old.meta // {
