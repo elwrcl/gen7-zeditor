@@ -1,5 +1,5 @@
 diff --git a/assets/keymaps/default-linux.json b/assets/keymaps/default-linux.json
-index db71a22..078fa5c 100644
+index db71a22..2d0fae1 100644
 --- a/assets/keymaps/default-linux.json
 +++ b/assets/keymaps/default-linux.json
 @@ -709,7 +709,7 @@
@@ -11,13 +11,17 @@ index db71a22..078fa5c 100644
        "ctrl-shift-d": "debug_panel::ToggleFocus",
        "ctrl-?": "agent::ToggleFocus",
        "alt-save": "workspace::SaveAll",
-@@ -1108,6 +1108,44 @@
+@@ -1108,6 +1108,48 @@
        "escape": "git::Cancel",
      },
    },
 +  {
 +    "context": "JjList",
 +    "bindings": {
++      "alt-up": "jj_panel::MoveChangeUp",
++      "alt-down": "jj_panel::MoveChangeDown",
++      "u": "jj_panel::AdvanceBookmark",
++      "p": "jj_panel::Push",
 +      "1": "jj_panel::ShowChanges",
 +      "2": "jj_panel::ShowLog",
 +      "space": "jj_panel::ToggleMark",
@@ -138,10 +142,10 @@ index c5c3a54..3b923d0 100644
  
 diff --git a/crates/git_ui/src/jj.rs b/crates/git_ui/src/jj.rs
 new file mode 100644
-index 0000000..5c68403
+index 0000000..9f0f8ef
 --- /dev/null
 +++ b/crates/git_ui/src/jj.rs
-@@ -0,0 +1,1004 @@
+@@ -0,0 +1,1053 @@
 +//! Talks to the `jj` command line tool. Everything here is independent of the UI.
 +
 +use anyhow::{Context as _, Result, anyhow, bail};
@@ -172,6 +176,7 @@ index 0000000..5c68403
 +    json(author.timestamp().ago()),
 +    json(stringify(bookmarks.join(" "))),
 +    json(stringify(working_copies.join(" "))),
++    "[" ++ local_bookmarks.map(|b| json(b.name())).join(",") ++ "]",
 +    json(empty),
 +    json(conflict),
 +    json(immutable),
@@ -236,6 +241,8 @@ index 0000000..5c68403
 +    pub bookmarks: String,
 +    /// The workspaces that are at this change, if there are several workspaces.
 +    pub workspaces: String,
++    /// The names in `bookmarks` that can be moved.
++    pub local_bookmarks: Vec<String>,
 +    pub empty: bool,
 +    pub conflict: bool,
 +    pub immutable: bool,
@@ -331,7 +338,7 @@ index 0000000..5c68403
 +    }
 +}
 +
-+fn exact_pattern(text: &str) -> String {
++pub fn exact_pattern(text: &str) -> String {
 +    format!("exact:{}", quoted(text))
 +}
 +
@@ -435,11 +442,14 @@ index 0000000..5c68403
 +        )
 +    }
 +
-+    /// A conflicted file of the working copy with the markers Git uses, which the
-+    /// editor has buttons for. `None` if Git's markers can't express it.
-+    pub async fn git_style_conflict(&self, path: &str) -> Result<Option<String>> {
++    /// Rewrites a conflicted file of the working copy with the markers Git uses,
++    /// which the editor has buttons for. Leaves it alone if those can't express
++    /// the conflict.
++    pub async fn use_git_conflict_markers(&self, path: &str) -> Result<()> {
++        let file = self.root.join(path);
++        let before = std::fs::read(&file)?;
 +        self.snapshot().await?;
-+        let bytes = run_for_bytes(
++        let contents = run_for_bytes(
 +            &self.root,
 +            &[
 +                "--config=ui.conflict-marker-style=git",
@@ -452,7 +462,26 @@ index 0000000..5c68403
 +            ],
 +        )
 +        .await?;
-+        Ok(editor_text(&bytes).filter(|text| has_git_conflict_markers(text)))
++        let usable = editor_text(&contents).is_some_and(|text| has_git_conflict_markers(&text));
++        if !usable || contents == before || std::fs::read(&file)? != before {
++            return Ok(());
++        }
++        // Replace the file in one step. If a snapshot saw it half written, jj
++        // would take the conflict for resolved and the markers for its contents.
++        // `.jj` is on the same file system, but never part of a snapshot.
++        let temporary = self
++            .root
++            .join(".jj")
++            .join(format!("zed-conflict-{}", std::process::id()));
++        let replace = || -> Result<()> {
++            std::fs::write(&temporary, &contents)?;
++            std::fs::set_permissions(&temporary, std::fs::metadata(&file)?.permissions())?;
++            std::fs::rename(&temporary, &file)?;
++            Ok(())
++        };
++        replace().inspect_err(|_| {
++            std::fs::remove_file(&temporary).ok();
++        })
 +    }
 +
 +    pub async fn workspaces(&self) -> Result<Vec<WorkspaceEntry>> {
@@ -571,6 +600,29 @@ index 0000000..5c68403
 +            .query(&["log", "--no-graph", "-r", "@", "-T", CONFLICTS_TEMPLATE])
 +            .await?;
 +        parse_json(output.trim_end())
++    }
++
++    /// Swaps a change with the one above or below it.
++    pub async fn move_change(&self, revision: &str, up: bool) -> Result<()> {
++        self.snapshot().await?;
++        let neighbor = format!("{revision}{}", if up { "+" } else { "-" });
++        let output = self
++            .query(&["log", "--no-graph", "-r", &neighbor, "-T", r#""x\n""#])
++            .await?;
++        match (output.lines().count(), up) {
++            (1, _) => {}
++            (0, _) => bail!("there is no change to swap with"),
++            (_, true) => bail!("several changes are on top of this one; drag it instead"),
++            (_, false) => bail!("this is a merge; drag it instead"),
++        }
++        let place = if up {
++            "--insert-after"
++        } else {
++            "--insert-before"
++        };
++        self.run(&["rebase", "--revisions", revision, place, &neighbor])
++            .await?;
++        Ok(())
 +    }
 +
 +    /// The closest local bookmarks at or below the working copy, and how many
@@ -972,10 +1024,11 @@ index 0000000..5c68403
 +
 +async fn run_for_bytes(directory: &Path, args: &[impl AsRef<str>]) -> Result<Vec<u8>> {
 +    // Another jj process, such as a snapshot triggered by watchman, can hold one
-+    // of Git's lock files for a moment. jj gives up before changing anything.
++    // of Git's lock files or make the working copy look stale for a moment. jj
++    // gives up before changing anything.
 +    for delay in [50, 200] {
 +        match run_once(directory, args).await {
-+            Err(error) if is_lock_conflict(&error.to_string()) => {
++            Err(error) if is_momentary_conflict(&error.to_string()) => {
 +                // Commands run on background threads, where blocking briefly is fine.
 +                std::thread::sleep(std::time::Duration::from_millis(delay));
 +            }
@@ -985,8 +1038,8 @@ index 0000000..5c68403
 +    run_once(directory, args).await
 +}
 +
-+fn is_lock_conflict(message: &str) -> bool {
-+    message.contains(".lock") && message.contains("File exists")
++pub(crate) fn is_momentary_conflict(message: &str) -> bool {
++    is_stale_error(message) || message.contains(".lock") && message.contains("File exists")
 +}
 +
 +async fn run_once(directory: &Path, args: &[impl AsRef<str>]) -> Result<Vec<u8>> {
@@ -1015,7 +1068,7 @@ index 0000000..5c68403
 +mod tests {
 +    use super::*;
 +
-+    const CHANGE: &str = r#"["qktv","q","ktv","00f6","merge\n\nbody","me","now","main","",true,true,false,true,false]"#;
++    const CHANGE: &str = r#"["qktv","q","ktv","00f6","merge\n\nbody","me","now","main","",["main"],true,true,false,true,false]"#;
 +
 +    #[test]
 +    fn parses_graph_and_changes() {
@@ -1068,11 +1121,11 @@ index 0000000..5c68403
 +    }
 +
 +    #[test]
-+    fn recognizes_lock_conflicts() {
-+        assert!(is_lock_conflict(
++    fn recognizes_momentary_conflicts() {
++        assert!(is_momentary_conflict(
 +            "4: File exists (os error 17) at path \"/r/.git/refs/jj/keep/4d4b.lock\""
 +        ));
-+        assert!(!is_lock_conflict("Error: No such path: a.lock"));
++        assert!(!is_momentary_conflict("Error: No such path: a.lock"));
 +    }
 +
 +    #[test]
@@ -1366,10 +1419,10 @@ index 0000000..35b4513
 +}
 diff --git a/crates/git_ui/src/jj_panel.rs b/crates/git_ui/src/jj_panel.rs
 new file mode 100644
-index 0000000..596b95f
+index 0000000..f7b042f
 --- /dev/null
 +++ b/crates/git_ui/src/jj_panel.rs
-@@ -0,0 +1,4731 @@
+@@ -0,0 +1,5082 @@
 +//! A source control panel for Jujutsu repositories.
 +
 +use crate::{
@@ -1377,7 +1430,7 @@ index 0000000..596b95f
 +    git_panel_settings::GitPanelSettings,
 +    jj::{
 +        Bookmark, Change, ChangedFile, HunkOperation, HunkRows, LogLine, Operation, Repo, Version,
-+        WorkspaceEntry, fileset, is_stale_error,
++        WorkspaceEntry, exact_pattern, fileset, is_stale_error,
 +    },
 +    jj_hunks::{HunkTarget, JjHunkRenderer, selected_hunks},
 +    multi_diff_view::MultiDiffView,
@@ -1475,6 +1528,12 @@ index 0000000..596b95f
 +        ShowChanges,
 +        /// Shows the log graph.
 +        ShowLog,
++        /// Moves the closest bookmark up to the latest finished change.
++        AdvanceBookmark,
++        /// Swaps the selected change with the one above it.
++        MoveChangeUp,
++        /// Swaps the selected change with the one below it.
++        MoveChangeDown,
 +    ]
 +);
 +
@@ -1517,6 +1576,9 @@ index 0000000..596b95f
 +    });
 +    on_panel::<Fetch>(workspace, |panel, window, cx| {
 +        panel.run(["git", "fetch"], Some("Fetched"), window, cx)
++    });
++    on_panel::<AdvanceBookmark>(workspace, |panel, window, cx| {
++        panel.advance_bookmark(window, cx)
 +    });
 +    on_panel::<Push>(workspace, |panel, window, cx| {
 +        panel.run(["git", "push"], Some("Pushed"), window, cx)
@@ -1660,6 +1722,9 @@ index 0000000..596b95f
 +/// Changes being dragged onto another one.
 +struct DraggedChanges(Vec<Arc<Change>>);
 +
++/// A local bookmark being dragged onto a change.
++struct DraggedBookmark(String);
++
 +/// Files being dragged onto a change.
 +struct DraggedFiles {
 +    change: Arc<Change>,
@@ -1702,7 +1767,7 @@ index 0000000..596b95f
 +                file,
 +                graph_width,
 +            } => RowKey::File(change.change_id.clone(), file.path.clone(), *graph_width),
-+            Row::Change { change, .. } => RowKey::Change(change.commit_id.clone()),
++            Row::Change { change, .. } => RowKey::Change(change.revision().to_string()),
 +            Row::Operation(operation) => RowKey::Operation(operation.id.clone()),
 +            Row::Conflict(path) => RowKey::Conflict(path.clone()),
 +            Row::Bookmark(bookmark) => RowKey::Bookmark(bookmark.display_name()),
@@ -2067,6 +2132,17 @@ index 0000000..596b95f
 +            Some(Row::Folder { change, path, .. }) => self.toggle_folder(&change, &path, cx),
 +            Some(Row::Version(version)) => self.open_version(version, window, cx),
 +            Some(Row::Workspace(entry)) => self.open_workspace(&entry, window, cx),
++            // Like switching branches: keep working on top of it.
++            Some(Row::Bookmark(bookmark)) => {
++                if let Some(change_id) = &bookmark.change_id {
++                    self.run(
++                        ["new", change_id.as_str()],
++                        Some("Started a new change on the bookmark; Undo goes back"),
++                        window,
++                        cx,
++                    )
++                }
++            }
 +            _ => {}
 +        }
 +    }
@@ -2519,6 +2595,77 @@ index 0000000..596b95f
 +        self.show_context_menu(menu, window.mouse_position(), window, cx);
 +    }
 +
++    fn move_bookmark(
++        &mut self,
++        name: &str,
++        target: &Change,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if target.local_bookmarks.iter().any(|other| other == name) {
++            return;
++        }
++        self.run(
++            [
++                "bookmark",
++                "move",
++                "--allow-backwards",
++                "--to",
++                target.revision(),
++                "--",
++                &exact_pattern(name),
++            ],
++            Some("Moved the bookmark; Undo goes back"),
++            window,
++            cx,
++        )
++    }
++
++    /// The closest bookmarks and the change they can move up to, if they aren't
++    /// there yet. A working copy without a description is still in progress, and
++    /// jj wouldn't push it.
++    fn bookmark_advance(&self) -> Option<(&[String], &Arc<Change>)> {
++        let (names, ahead) = self.state.nearest_bookmarks.as_ref()?;
++        let (target, distance) = match &self.state.working_copy[..] {
++            [change, parent] if change.description.is_empty() => (parent, 1),
++            [change, ..] => (change, 0),
++            [] => return None,
++        };
++        (*ahead > distance).then_some((names, target))
++    }
++
++    fn advance_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        let Some((names, target)) = self.bookmark_advance() else {
++            return;
++        };
++        let mut args = vec![
++            "bookmark".to_string(),
++            "move".into(),
++            format!("--to={}", target.revision()),
++            "--".into(),
++        ];
++        args.extend(names.iter().map(|name| exact_pattern(name)));
++        self.run(args, None, window, cx)
++    }
++
++    fn move_change(
++        &mut self,
++        change: &Change,
++        up: bool,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        let revision = change.revision().to_string();
++        self.perform(
++            None,
++            move |repo| async move { repo.move_change(&revision, up).await },
++            Task::ready(Ok(())),
++            window,
++            cx,
++        )
++        .detach();
++    }
++
 +    fn drop_files(
 +        &mut self,
 +        dragged: &DraggedFiles,
@@ -2699,22 +2846,11 @@ index 0000000..596b95f
 +                .await?;
 +            // jj would mistake unsaved edits for the old state, so leave those alone.
 +            if !buffer.read_with(cx, |buffer, _| buffer.is_dirty()) {
-+                let version = buffer.read_with(cx, |buffer, _| buffer.version());
-+                let text = cx
-+                    .background_spawn(async move { repo.git_style_conflict(&relative_path).await })
-+                    .await?;
-+                let changed = buffer.update(cx, |buffer, cx| match text {
-+                    Some(text) if buffer.version() == version && buffer.text() != text => {
-+                        buffer.set_text(text, cx);
-+                        true
-+                    }
-+                    _ => false,
-+                });
-+                if changed {
-+                    project
-+                        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
-+                        .await?;
-+                }
++                // The unmodified buffer follows the file on disk.
++                cx.background_spawn(
++                    async move { repo.use_git_conflict_markers(&relative_path).await },
++                )
++                .await?;
 +            }
 +            let item = workspace
 +                .update_in(cx, |workspace, window, cx| {
@@ -3035,9 +3171,10 @@ index 0000000..596b95f
 +    }
 +
 +    fn prompt_new_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-+        // An empty working copy is usually just the place for the next change.
++        // Without a description the working copy is still in progress, and jj
++        // wouldn't push it.
 +        let change = match &self.state.working_copy[..] {
-+            [change, parent] if change.empty && change.description.is_empty() => parent,
++            [change, parent] if change.description.is_empty() => parent,
 +            [change, ..] => change,
 +            [] => return,
 +        };
@@ -3638,6 +3775,14 @@ index 0000000..596b95f
 +                },
 +            ))
 +            .separator()
++            .item(entry("Move Up", mutable, {
++                let change = change.clone();
++                Box::new(move |panel, window, cx| panel.move_change(&change, true, window, cx))
++            }))
++            .item(entry("Move Down", mutable, {
++                let change = change.clone();
++                Box::new(move |panel, window, cx| panel.move_change(&change, false, window, cx))
++            }))
 +            .item(command(
 +                "Rebase Working Copy's Branch onto This",
 +                !change.working_copy,
@@ -3968,6 +4113,8 @@ index 0000000..596b95f
 +        entry: &WorkspaceEntry,
 +        cx: &mut Context<Self>,
 +    ) -> AnyElement {
++        // A tooltip would cover the menu that was just opened.
++        let show_tooltip = self.context_menu.is_none();
 +        let location = match &entry.root {
 +            Some(root) => root.display().to_string(),
 +            None => "Unknown location".to_string(),
@@ -3985,7 +4132,7 @@ index 0000000..596b95f
 +                    this.show_context_menu(menu, event.position, window, cx);
 +                }
 +            }))
-+            .tooltip(Tooltip::text(location))
++            .when(show_tooltip, |item| item.tooltip(Tooltip::text(location)))
 +            .child(
 +                h_flex()
 +                    .gap_1p5()
@@ -4025,6 +4172,8 @@ index 0000000..596b95f
 +        version: &Version,
 +        cx: &mut Context<Self>,
 +    ) -> AnyElement {
++        // A tooltip would cover the menu that was just opened.
++        let show_tooltip = self.context_menu.is_none();
 +        let operation = version.operation.clone().unwrap_or_default();
 +        item.on_click(
 +            cx.listener(move |this, event, window, cx| this.click_row(ix, event, window, cx)),
@@ -4039,7 +4188,9 @@ index 0000000..596b95f
 +                }
 +            }
 +        }))
-+        .tooltip(Tooltip::text(operation.clone()))
++        .when(show_tooltip, |item| {
++            item.tooltip(Tooltip::text(operation.clone()))
++        })
 +        .child(
 +            h_flex()
 +                .gap_1p5()
@@ -4068,6 +4219,8 @@ index 0000000..596b95f
 +        path: &str,
 +        cx: &mut Context<Self>,
 +    ) -> AnyElement {
++        // A tooltip would cover the menu that was just opened.
++        let show_tooltip = self.context_menu.is_none();
 +        item.indent_level(1)
 +            .on_click(
 +                cx.listener(move |this, event, window, cx| this.click_row(ix, event, window, cx)),
@@ -4081,7 +4234,9 @@ index 0000000..596b95f
 +                    this.show_context_menu(menu, event.position, window, cx);
 +                }
 +            }))
-+            .tooltip(Tooltip::text("Open at the first conflict"))
++            .when(show_tooltip, |item| {
++                item.tooltip(Tooltip::text("Open at the first conflict"))
++            })
 +            .child(
 +                h_flex()
 +                    .gap_1p5()
@@ -4170,6 +4325,8 @@ index 0000000..596b95f
 +        change: &Arc<Change>,
 +        cx: &mut Context<Self>,
 +    ) -> AnyElement {
++        // A tooltip would cover the menu that was just opened.
++        let show_tooltip = self.context_menu.is_none();
 +        let count = self
 +            .state
 +            .files
@@ -4180,14 +4337,10 @@ index 0000000..596b95f
 +        } else {
 +            "Parent"
 +        };
-+        let can_squash = change.working_copy
-+            && count > 0
-+            && self
-+                .state
-+                .working_copy
-+                .get(1)
-+                .is_some_and(|parent| !parent.immutable);
-+        item.toggle(!self.collapsed_groups.contains(&change.change_id))
++        let can_squash = change.working_copy && count > 0 && self.can_change_parent();
++        let can_take_back = !change.working_copy && count > 0 && !change.immutable;
++        let item = item
++            .toggle(!self.collapsed_groups.contains(&change.change_id))
 +            .always_show_disclosure_icon(true)
 +            .on_toggle(cx.listener({
 +                let change = change.clone();
@@ -4197,7 +4350,7 @@ index 0000000..596b95f
 +                cx.listener(move |this, event, window, cx| this.click_row(ix, event, window, cx)),
 +            )
 +            .on_secondary_mouse_down(self.change_menu_listener(ix, change, cx))
-+            .tooltip(change_tooltip(change))
++            .when(show_tooltip, |item| item.tooltip(change_tooltip(change)))
 +            .child(
 +                h_flex()
 +                    .gap_1p5()
@@ -4216,6 +4369,23 @@ index 0000000..596b95f
 +                                .tooltip(Tooltip::text("Squash into parent"))
 +                                .on_click(cx.listener(|this, _, window, cx| {
 +                                    this.squash("@".into(), None, window, cx)
++                                })),
++                        )
++                    })
++                    .when(can_take_back, |slot| {
++                        let change = change.clone();
++                        slot.child(
++                            IconButton::new(("take-back", ix), IconName::ArrowUp)
++                                .icon_size(IconSize::Small)
++                                .tooltip(Tooltip::text("Move all to the working copy"))
++                                .on_click(cx.listener(move |this, _, window, cx| {
++                                    let files = this
++                                        .state
++                                        .files
++                                        .get(&change.commit_id)
++                                        .cloned()
++                                        .unwrap_or_default();
++                                    this.move_files(change.revision(), "@", &files, window, cx)
 +                                })),
 +                        )
 +                    })
@@ -4240,8 +4410,25 @@ index 0000000..596b95f
 +                                .color(Color::Muted),
 +                        )
 +                    }),
-+            )
++            );
++        div()
++            .id(("jj-group", ix))
++            .child(item)
++            .drag_over::<DraggedFiles>(|style, _, _, cx| {
++                style.bg(cx.theme().colors().drop_target_background)
++            })
++            .on_drop(cx.listener({
++                let change = change.clone();
++                move |this, dragged: &DraggedFiles, window, cx| {
++                    this.drop_files(dragged, &change, window, cx)
++                }
++            }))
 +            .into_any_element()
++    }
++
++    /// Whether the working copy has one parent, and jj lets it be rewritten.
++    fn can_change_parent(&self) -> bool {
++        matches!(&self.state.working_copy[..], [_, parent] if !parent.immutable)
 +    }
 +
 +    fn render_file(
@@ -4253,10 +4440,14 @@ index 0000000..596b95f
 +        graph_width: usize,
 +        cx: &mut Context<Self>,
 +    ) -> AnyElement {
++        // A tooltip would cover the menu that was just opened.
++        let show_tooltip = self.context_menu.is_none();
 +        let (directory, name) = match file.path.rsplit_once('/') {
 +            Some((directory, name)) => (Some(directory.to_string()), name.to_string()),
 +            None => (None, file.path.clone()),
 +        };
++        let in_parent_group = graph_width == 0 && !change.working_copy;
++        let can_squash = !in_parent_group && (!change.working_copy || self.can_change_parent());
 +        let status_color = match file.status {
 +            _ if file.conflict => Color::Conflict,
 +            'A' | 'C' => Color::Created,
@@ -4282,7 +4473,7 @@ index 0000000..596b95f
 +                    this.show_context_menu(menu, event.position, window, cx);
 +                }
 +            }))
-+            .tooltip(Tooltip::text(tooltip))
++            .when(show_tooltip, |item| item.tooltip(Tooltip::text(tooltip)))
 +            .child(
 +                h_flex()
 +                    .gap_1p5()
@@ -4329,17 +4520,39 @@ index 0000000..596b95f
 +                                    })),
 +                            )
 +                        })
-+                        .child(
-+                            IconButton::new(("squash-file", ix), IconName::ArrowDown)
-+                                .icon_size(IconSize::Small)
-+                                .tooltip(Tooltip::text("Squash into parent"))
-+                                .on_click(cx.listener({
-+                                    let (change, file) = (change.clone(), file.clone());
-+                                    move |this, _, window, cx| {
-+                                        this.squash_file(&change, &file, window, cx)
-+                                    }
-+                                })),
-+                        )
++                        .when(in_parent_group, |slot| {
++                            slot.child(
++                                IconButton::new(("take-back-file", ix), IconName::ArrowUp)
++                                    .icon_size(IconSize::Small)
++                                    .tooltip(Tooltip::text("Move to the working copy"))
++                                    .on_click(cx.listener({
++                                        let (change, file) = (change.clone(), file.clone());
++                                        move |this, _, window, cx| {
++                                            let files = this.files_for_action(&change, &file);
++                                            this.move_files(
++                                                change.revision(),
++                                                "@",
++                                                &files,
++                                                window,
++                                                cx,
++                                            )
++                                        }
++                                    })),
++                            )
++                        })
++                        .when(can_squash, |slot| {
++                            slot.child(
++                                IconButton::new(("squash-file", ix), IconName::ArrowDown)
++                                    .icon_size(IconSize::Small)
++                                    .tooltip(Tooltip::text("Squash into parent"))
++                                    .on_click(cx.listener({
++                                        let (change, file) = (change.clone(), file.clone());
++                                        move |this, _, window, cx| {
++                                            this.squash_file(&change, &file, window, cx)
++                                        }
++                                    })),
++                            )
++                        })
 +                        .child(
 +                            IconButton::new(("discard", ix), IconName::Undo)
 +                                .icon_size(IconSize::Small)
@@ -4382,6 +4595,8 @@ index 0000000..596b95f
 +        change: &Arc<Change>,
 +        cx: &mut Context<Self>,
 +    ) -> AnyElement {
++        // A tooltip would cover the menu that was just opened.
++        let show_tooltip = self.context_menu.is_none();
 +        let graph_color = if change.working_copy {
 +            Color::Accent
 +        } else {
@@ -4392,7 +4607,7 @@ index 0000000..596b95f
 +                cx.listener(move |this, event, window, cx| this.click_row(ix, event, window, cx)),
 +            )
 +            .on_secondary_mouse_down(self.change_menu_listener(ix, change, cx))
-+            .tooltip(change_tooltip(change))
++            .when(show_tooltip, |item| item.tooltip(change_tooltip(change)))
 +            .child(
 +                h_flex()
 +                    .gap_1p5()
@@ -4414,14 +4629,9 @@ index 0000000..596b95f
 +                                .single_line(),
 +                        )
 +                    })
-+                    .when(!change.bookmarks.is_empty(), |row| {
-+                        row.child(
-+                            Label::new(change.bookmarks.clone())
-+                                .size(LabelSize::Small)
-+                                .color(Color::Accent)
-+                                .single_line(),
-+                        )
-+                    })
++                    .children(change.bookmarks.split_whitespace().enumerate().map(
++                        |(label_ix, label)| self.render_bookmark_label(ix, label_ix, label, change),
++                    ))
 +                    .child(description_label(change)),
 +            );
 +        let changes = self.changes_for_action(change);
@@ -4441,6 +4651,15 @@ index 0000000..596b95f
 +            .drag_over::<DraggedFiles>(|style, _, _, cx| {
 +                style.bg(cx.theme().colors().drop_target_background)
 +            })
++            .drag_over::<DraggedBookmark>(|style, _, _, cx| {
++                style.bg(cx.theme().colors().drop_target_background)
++            })
++            .on_drop(cx.listener({
++                let change = change.clone();
++                move |this, dragged: &DraggedBookmark, window, cx| {
++                    this.move_bookmark(&dragged.0, &change, window, cx)
++                }
++            }))
 +            .on_drop(cx.listener({
 +                let change = change.clone();
 +                move |this, dragged: &DraggedChanges, window, cx| {
@@ -4453,6 +4672,39 @@ index 0000000..596b95f
 +                    this.drop_files(dragged, &change, window, cx)
 +                }
 +            }))
++            .into_any_element()
++    }
++
++    /// A bookmark in the log. Local ones can be dragged to another change.
++    fn render_bookmark_label(
++        &self,
++        row_ix: usize,
++        label_ix: usize,
++        text: &str,
++        change: &Change,
++    ) -> AnyElement {
++        let label = Label::new(text.to_string())
++            .size(LabelSize::Small)
++            .color(Color::Accent)
++            .single_line();
++        // jj marks bookmarks that differ from the remote with a star, and
++        // conflicted ones with question marks.
++        let name = text.trim_end_matches(['*', '?']);
++        if !change.local_bookmarks.iter().any(|local| local == name) {
++            return label.into_any_element();
++        }
++        let name = name.to_string();
++        div()
++            .id(SharedString::from(format!(
++                "jj-bookmark-{row_ix}-{label_ix}"
++            )))
++            .flex_none()
++            .cursor_grab()
++            .child(label)
++            .on_drag(DraggedBookmark(name), |dragged, _, _, cx| {
++                let label = SharedString::from(dragged.0.clone());
++                cx.new(|_| DragLabel(label))
++            })
 +            .into_any_element()
 +    }
 +
@@ -4545,6 +4797,20 @@ index 0000000..596b95f
 +                    .gap_1()
 +                    .min_w_0()
 +                    .child(self.render_nearest_bookmark(cx))
++                    .children(self.bookmark_advance().map(|(names, target)| {
++                        IconButton::new("advance-bookmark", IconName::ArrowUp)
++                            .icon_size(IconSize::Small)
++                            .disabled(disabled)
++                            .tooltip(Tooltip::for_action_title(
++                                format!("Move {} to {}", names.join(", "), target.short_id()),
++                                &AdvanceBookmark,
++                            ))
++                            .on_click(
++                                cx.listener(|this, _, window, cx| {
++                                    this.advance_bookmark(window, cx)
++                                }),
++                            )
++                    }))
 +                    .when(self.running, |header| {
 +                        header.child(
 +                            Label::new("running…")
@@ -4668,7 +4934,18 @@ index 0000000..596b95f
 +    }
 +
 +    fn render_nearest_bookmark(&self, cx: &mut Context<Self>) -> impl IntoElement {
-+        let (label, tooltip) = match &self.state.nearest_bookmarks {
++        // An empty working copy is only the place for the next change.
++        let empty = self
++            .state
++            .working_copy
++            .first()
++            .is_some_and(|change| change.empty && change.description.is_empty());
++        let nearest = self
++            .state
++            .nearest_bookmarks
++            .as_ref()
++            .map(|(names, ahead)| (names, ahead.saturating_sub(usize::from(empty))));
++        let (label, tooltip) = match nearest {
 +            Some((names, 0)) => (
 +                names.join(", "),
 +                "The working copy is at this bookmark".to_string(),
@@ -4770,6 +5047,18 @@ index 0000000..596b95f
 +                            .map(|change| change_id_label(change, cx)),
 +                    )
 +                    .child(div().flex_1())
++                    .child(
++                        Button::new("push", "Push")
++                            .label_size(LabelSize::Small)
++                            .disabled(self.running)
++                            .tooltip(Tooltip::for_action_title(
++                                "Push the tracked bookmarks (jj git push)",
++                                &Push,
++                            ))
++                            .on_click(cx.listener(|this, _, window, cx| {
++                                this.run(["git", "push"], Some("Pushed"), window, cx)
++                            })),
++                    )
 +                    .child(
 +                        Button::new("describe", "Describe")
 +                            .label_size(LabelSize::Small)
@@ -5215,7 +5504,7 @@ index 0000000..596b95f
 +                                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
 +                                    .disabled(self.running)
 +                                    .tooltip(Tooltip::text(
-+                                        "On the working copy, or on its parent if the working copy is empty",
++                                        "On the working copy, or on its parent while the working copy has no description",
 +                                    ))
 +                                    .on_click(cx.listener(|this, _, window, cx| {
 +                                        this.prompt_new_bookmark(window, cx)
@@ -5281,6 +5570,16 @@ index 0000000..596b95f
 +                            .on_action(cx.listener(|this, _: &BookmarkSelected, window, cx| {
 +                                if let Some(change) = this.selected_change() {
 +                                    this.prompt_bookmark(&change, window, cx)
++                                }
++                            }))
++                            .on_action(cx.listener(|this, _: &MoveChangeUp, window, cx| {
++                                if let Some(change) = this.selected_change() {
++                                    this.move_change(&change, true, window, cx)
++                                }
++                            }))
++                            .on_action(cx.listener(|this, _: &MoveChangeDown, window, cx| {
++                                if let Some(change) = this.selected_change() {
++                                    this.move_change(&change, false, window, cx)
 +                                }
 +                            }))
 +                            .on_action(cx.listener(|this, _: &OpenMenu, window, cx| {
@@ -5391,19 +5690,29 @@ index 0000000..596b95f
 +
 +    /// Returns false when jj isn't installed.
 +    fn jj(directory: &Path, args: &[&str]) -> bool {
-+        let output = match util::command::new_std_command("jj")
-+            .current_dir(directory)
-+            .args([
-+                "--config=user.name=Test",
-+                "--config=user.email=test@example.com",
-+            ])
-+            .args(args)
-+            .output()
-+        {
-+            Ok(output) => output,
-+            Err(_) => return false,
-+        };
-+        assert!(output.status.success(), "jj {args:?}: {output:?}");
++        for attempt in 0.. {
++            let Ok(output) = util::command::new_std_command("jj")
++                .current_dir(directory)
++                .args([
++                    "--config=user.name=Test",
++                    "--config=user.email=test@example.com",
++                ])
++                .args(args)
++                .output()
++            else {
++                return false;
++            };
++            if output.status.success() {
++                break;
++            }
++            // The panel or watchman may be running jj at the same time.
++            let message = String::from_utf8_lossy(&output.stderr);
++            assert!(
++                attempt < 5 && crate::jj::is_momentary_conflict(&message),
++                "jj {args:?}: {message}"
++            );
++            std::thread::sleep(Duration::from_millis(100));
++        }
 +        true
 +    }
 +
@@ -5652,6 +5961,101 @@ index 0000000..596b95f
 +            panel.restore_version(&change, &old, window, cx)
 +        });
 +        wait_until(&panel, cx, |_| text("@").contains("EIGHT")).await;
++
++        // A file goes down to the parent and back up, by dropping it on the group.
++        jj(&root, &["new", "-m", "carrier"]);
++        std::fs::write(root.join("carried"), "x").unwrap();
++        panel.update_in(cx, |panel, _, cx| {
++            panel.view = View::Changes;
++            panel.refresh(cx);
++        });
++        let holds = |panel: &JjPanel, ix: usize| {
++            let change = panel.state.working_copy.get(ix)?;
++            let files = panel.state.files.get(&change.commit_id)?;
++            let file = files.iter().find(|file| file.path == "carried")?;
++            Some((change.clone(), file.clone()))
++        };
++        wait_until(&panel, cx, |panel| holds(panel, 0).is_some()).await;
++        for (from, to) in [(0, 1), (1, 0)] {
++            panel.update_in(cx, |panel, window, cx| {
++                let (change, file) = holds(panel, from).unwrap();
++                let target = panel.state.working_copy[to].clone();
++                let files = vec![file];
++                panel.drop_files(&DraggedFiles { change, files }, &target, window, cx)
++            });
++            wait_until(&panel, cx, |panel| {
++                holds(panel, to).is_some() && holds(panel, from).is_none()
++            })
++            .await;
++        }
++        jj(&root, &["abandon", "@"]);
++
++        // Reorder changes, and move the bookmark by button, dropping and clicking.
++        // Abandoning left an empty change behind.
++        jj(&root, &["describe", "-m", "upper"]);
++        std::fs::write(root.join("upper"), "").unwrap();
++        jj(&root, &["new"]);
++        panel.update_in(cx, |panel, window, cx| {
++            panel.view = View::Changes;
++            panel.refresh(cx);
++            window.focus(&panel.list_focus_handle, cx);
++        });
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[1].title() == "upper"
++        })
++        .await;
++        let upper = panel.read_with(cx, |panel, _| panel.state.working_copy[1].clone());
++        panel.update_in(cx, |panel, window, cx| {
++            panel.move_change(&upper, false, window, cx)
++        });
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[1].title() == "both"
++        })
++        .await;
++        panel.update_in(cx, |panel, window, cx| {
++            panel.move_change(&upper, true, window, cx)
++        });
++        let position = |up_to_date: &JjPanel| up_to_date.state.nearest_bookmarks.clone();
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[1].title() == "upper"
++        })
++        .await;
++        panel.update_in(cx, |panel, window, cx| panel.advance_bookmark(window, cx));
++        wait_until(&panel, cx, |panel| {
++            position(panel) == Some((vec!["topic".into()], 1))
++        })
++        .await;
++        panel.read_with(cx, |panel, _| {
++            assert!(panel.bookmark_advance().is_none(), "nothing left to do")
++        });
++        cx.simulate_keystrokes("2");
++        wait_until(&panel, cx, |panel| !panel.state.log.is_empty()).await;
++        let base = panel.read_with(cx, |panel, _| {
++            let base = |line: &LogLine| match line {
++                LogLine::Change { change, .. } if change.title() == "base" => Some(change.clone()),
++                _ => None,
++            };
++            panel.state.log.iter().find_map(base).unwrap()
++        });
++        panel.update_in(cx, |panel, window, cx| {
++            panel.move_bookmark("topic", &base, window, cx)
++        });
++        wait_until(&panel, cx, |panel| {
++            position(panel).is_some_and(|(_, ahead)| ahead > 1)
++        })
++        .await;
++        panel.update(cx, |panel, cx| panel.set_view(View::Bookmarks, cx));
++        wait_until(&panel, cx, |panel| !panel.state.bookmarks.is_empty()).await;
++        cx.simulate_keystrokes("home enter");
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[1].title() == "base"
++        })
++        .await;
++        cx.simulate_keystrokes("ctrl-z");
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[1].title() != "base"
++        })
++        .await;
 +
 +        // Workspaces: create, rename, get stale and recover, delete.
 +        panel.update_in(cx, |panel, window, cx| {

@@ -155,10 +155,13 @@ nix run github:elwrcl/gen7-zeditor
 project.
 
 - At the top, the closest bookmark and how many changes the working copy is ahead
-  of it.
+  of it. The arrow next to it moves the bookmark up to the latest described change,
+  so publishing is Commit, arrow, Push.
 - **Changes** tab: the files changed in the working copy and its parents, optionally grouped by
   folder. Clicking one shows its diff; the working copy's side can be edited.
   Ctrl- or shift-click marks several files to squash, move or discard together.
+- Arrows, and dragging, move files between the working copy and its parent, unless
+  the parent is immutable.
 - Squash, Split and Discard buttons on every hunk of a diff. With lines selected
   they apply to just those lines. They are also available as
   `jj_panel::SquashSelection`, `SplitSelection` and `DiscardSelection`.
@@ -173,7 +176,8 @@ project.
   another one offers to rebase or squash it, dropping files moves them there.
   Ctrl- or shift-click marks several changes to squash, rebase, merge, duplicate
   or abandon together.
-- Bookmarks: create, move, rename, delete, forget, push, track and untrack.
+- Bookmarks: click one to start a change on it, drag it to another change in the
+  log, or create, move, rename, delete, forget, push, track and untrack.
 - Workspaces: create one next to the repository (`repo` and `tests` give
   `repo-tests`), open it in a new window, rename, forget or delete it. When another
   workspace rewrote this one's working copy, the panel offers to update the files.
@@ -193,6 +197,8 @@ Keys while the list is focused:
 | `delete`            | discard a file, abandon a change, delete a bookmark |
 | `e`, `n`, `d`, `b`  | edit, new on top, describe, bookmark               |
 | `ctrl-z`, `ctrl-shift-z` | `jj undo`, `jj redo`                          |
+| `alt-up`, `alt-down` | swap a change with the one above or below it       |
+| `u`, `p`            | move the closest bookmark up, push                 |
 | `menu`, `shift-f10` | context menu                                       |
 | `tab`               | to the description editor and back                 |
 
