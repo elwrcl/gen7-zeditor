@@ -154,16 +154,41 @@ nix run github:elwrcl/gen7-zeditor
 `ctrl-shift-g` opens it. It runs the `jj` on your `PATH` and needs a local
 project.
 
-- The files changed in the working copy and its parents. Clicking one shows its
-  diff; the working copy's side can be edited. Right-click to squash, move or
-  discard a file.
+- The files changed in the working copy and its parents, optionally grouped by
+  folder. Clicking one shows its diff; the working copy's side can be edited.
+  Ctrl- or shift-click marks several files to squash, move or discard together.
+- Squash, Split and Discard buttons on every hunk of a diff. With lines selected
+  they apply to just those lines. They are also available as
+  `jj_panel::SquashSelection`, `SplitSelection` and `DiscardSelection`.
+- Conflicted files, which open at the first conflict. Right-click to take one
+  side.
 - A description editor: `alt-enter` describes the working copy, `ctrl-enter`
   also starts a new change (`jj commit`).
 - The log graph, filtered by a revset. Clicking a change lists its files;
   right-click for edit, new, describe, squash, rebase, merge, duplicate, revert,
-  bookmark, push and abandon.
+  bookmark, push, abandon and the change's earlier versions. Dropping a change on
+  another one offers to rebase or squash it, dropping files moves them there.
+- Bookmarks: move, rename, delete, forget, push, track and untrack.
+- Workspaces: create one next to the repository (`repo` and `tests` give
+  `repo-tests`), open it in a new window, rename, forget or delete it. When another
+  workspace rewrote this one's working copy, the panel offers to update the files.
 - Undo, redo, absorb, fetch, push, and the operation log, which can restore an
   earlier operation.
+- "View History" on a file shows the changes that touched it.
+
+Keys while the list is focused:
+
+| Key                 | Action                                             |
+| ------------------- | -------------------------------------------------- |
+| arrows, `enter`     | move, expand or collapse, open                     |
+| `space`             | mark a file                                        |
+| `o`                 | open the file itself                               |
+| `s`                 | squash into the parent                             |
+| `delete`            | discard a file, abandon a change, delete a bookmark |
+| `e`, `n`, `d`, `b`  | edit, new on top, describe, bookmark               |
+| `ctrl-z`, `ctrl-shift-z` | `jj undo`, `jj redo`                          |
+| `menu`, `shift-f10` | context menu                                       |
+| `tab`               | to the description editor and back                 |
 
 Zed's Git UI is still there but off by default. To get it back:
 
@@ -175,8 +200,9 @@ Zed's Git UI is still there but off by default. To get it back:
 }
 ```
 
-The change markers in the editor's gutter and the inline blame still come from
-Git, so they need a colocated repository (`jj git init --colocate`).
+The change markers in the editor's gutter and blame read the colocated Git
+repository, whose `HEAD` is the working copy's parent. Without one the panel
+offers to add it (`jj git colocation enable`). The blame gutter shows change IDs.
 
 ## Updates
 
