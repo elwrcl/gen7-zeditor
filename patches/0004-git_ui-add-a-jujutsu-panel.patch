@@ -1,5 +1,5 @@
 diff --git a/assets/keymaps/default-linux.json b/assets/keymaps/default-linux.json
-index db71a22..e1ec501 100644
+index db71a22..078fa5c 100644
 --- a/assets/keymaps/default-linux.json
 +++ b/assets/keymaps/default-linux.json
 @@ -709,7 +709,7 @@
@@ -11,13 +11,15 @@ index db71a22..e1ec501 100644
        "ctrl-shift-d": "debug_panel::ToggleFocus",
        "ctrl-?": "agent::ToggleFocus",
        "alt-save": "workspace::SaveAll",
-@@ -1108,6 +1108,42 @@
+@@ -1108,6 +1108,44 @@
        "escape": "git::Cancel",
      },
    },
 +  {
 +    "context": "JjList",
 +    "bindings": {
++      "1": "jj_panel::ShowChanges",
++      "2": "jj_panel::ShowLog",
 +      "space": "jj_panel::ToggleMark",
 +      "o": "jj_panel::OpenFile",
 +      "s": "jj_panel::SquashSelected",
@@ -136,10 +138,10 @@ index c5c3a54..3b923d0 100644
  
 diff --git a/crates/git_ui/src/jj.rs b/crates/git_ui/src/jj.rs
 new file mode 100644
-index 0000000..feb6b91
+index 0000000..5c68403
 --- /dev/null
 +++ b/crates/git_ui/src/jj.rs
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,1004 @@
 +//! Talks to the `jj` command line tool. Everything here is independent of the UI.
 +
 +use anyhow::{Context as _, Result, anyhow, bail};
@@ -433,6 +435,26 @@ index 0000000..feb6b91
 +        )
 +    }
 +
++    /// A conflicted file of the working copy with the markers Git uses, which the
++    /// editor has buttons for. `None` if Git's markers can't express it.
++    pub async fn git_style_conflict(&self, path: &str) -> Result<Option<String>> {
++        self.snapshot().await?;
++        let bytes = run_for_bytes(
++            &self.root,
++            &[
++                "--config=ui.conflict-marker-style=git",
++                "file",
++                "show",
++                "--ignore-working-copy",
++                "-r",
++                "@",
++                &fileset(path),
++            ],
++        )
++        .await?;
++        Ok(editor_text(&bytes).filter(|text| has_git_conflict_markers(text)))
++    }
++
 +    pub async fn workspaces(&self) -> Result<Vec<WorkspaceEntry>> {
 +        let output = self
 +            .query(&["workspace", "list", "-T", WORKSPACE_TEMPLATE])
@@ -463,8 +485,21 @@ index 0000000..feb6b91
 +    }
 +
 +    /// Renaming only works from within the workspace.
-+    pub async fn rename_workspace(&self, root: &Path, new_name: &str) -> Result<()> {
++    pub async fn rename_workspace(
++        &self,
++        root: &Path,
++        old_name: &str,
++        new_name: &str,
++    ) -> Result<()> {
 +        run_in(root, &["workspace", "rename", "--", new_name]).await?;
++        // A snapshot watchman runs in that directory at the same moment still
++        // uses the old name. Merging both operations leaves it behind, without
++        // a directory.
++        std::thread::sleep(std::time::Duration::from_millis(300));
++        let is_leftover = |entry: &WorkspaceEntry| entry.name == old_name && entry.root.is_none();
++        if old_name != new_name && self.workspaces().await?.iter().any(is_leftover) {
++            self.run(&["workspace", "forget", "--", old_name]).await?;
++        }
 +        Ok(())
 +    }
 +
@@ -538,6 +573,27 @@ index 0000000..feb6b91
 +        parse_json(output.trim_end())
 +    }
 +
++    /// The closest local bookmarks at or below the working copy, and how many
++    /// changes the working copy is ahead of them.
++    pub async fn nearest_bookmarks(&self) -> Result<Option<(Vec<String>, usize)>> {
++        const NEAREST: &str = "heads(::@ & bookmarks())";
++        let template =
++            r#""[" ++ self.local_bookmarks().map(|b| json(b.name())).join(",") ++ "]\n""#;
++        let output = self
++            .query(&["log", "--no-graph", "-r", NEAREST, "-T", template])
++            .await?;
++        let names: Vec<Vec<String>> = output.lines().map(parse_json).collect::<Result<_>>()?;
++        let names = names.concat();
++        if names.is_empty() {
++            return Ok(None);
++        }
++        let revset = format!("{NEAREST}..@");
++        let ahead = self
++            .query(&["log", "--no-graph", "-r", &revset, "-T", r#""x\n""#])
++            .await?;
++        Ok(Some((names, ahead.lines().count())))
++    }
++
 +    pub async fn bookmarks(&self) -> Result<Vec<Bookmark>> {
 +        let output = self
 +            .query(&["bookmark", "list", "--all-remotes", "-T", BOOKMARK_TEMPLATE])
@@ -577,19 +633,26 @@ index 0000000..feb6b91
 +    /// Moves changes from one revision into another (its parent when `into` is
 +    /// `None`). jj would open an editor to combine two descriptions; join them
 +    /// instead.
-+    pub async fn squash(&self, from: &str, into: Option<&str>) -> Result<()> {
-+        let into = match into {
-+            Some(into) => into.to_string(),
-+            None => format!("{from}-"),
++    pub async fn squash(&self, from: &[String], into: Option<&str>) -> Result<()> {
++        let into = match (into, from) {
++            (Some(into), _) => into.to_string(),
++            (None, [from]) => format!("{from}-"),
++            (None, _) => bail!("several changes need a destination"),
 +        };
-+        let source = self.description(from).await?;
-+        let destination = self.description(&into).await?;
-+        let mut args = vec![
-+            "squash".to_string(),
-+            format!("--from={from}"),
-+            format!("--into={into}"),
-+        ];
-+        if let Some(message) = combined_description(&destination, &source) {
++        let mut message = self.description(&into).await?;
++        let mut combined = false;
++        for from in from {
++            let source = self.description(from).await?;
++            if let Some(both) = combined_description(&message, &source) {
++                message = both;
++                combined = true;
++            } else if message.trim().is_empty() {
++                message = source;
++            }
++        }
++        let mut args = vec!["squash".to_string(), format!("--into={into}")];
++        args.extend(from.iter().map(|from| format!("--from={from}")));
++        if combined {
 +            args.push(format!("--message={message}"));
 +        }
 +        self.run(&args).await?;
@@ -843,6 +906,18 @@ index 0000000..feb6b91
 +    }
 +}
 +
++/// Whether every conflict in the text has Git's markers. jj falls back to its own
++/// for conflicts with more than two sides.
++fn has_git_conflict_markers(text: &str) -> bool {
++    let count = |marker: &str| text.lines().filter(|line| line.starts_with(marker)).count();
++    let conflicts = count("<<<<<<< ");
++    conflicts > 0
++        && count("=======") == conflicts
++        && count(">>>>>>> ") == conflicts
++        && count("+++++++ ") == 0
++        && count("%%%%%%% ") == 0
++}
++
 +pub fn is_stale_error(message: &str) -> bool {
 +    message.contains("working copy is stale")
 +}
@@ -972,6 +1047,15 @@ index 0000000..feb6b91
 +        assert_eq!(files["77"][0].source_path, "a");
 +        assert_eq!(files["77"][0].path, "b \"q\" ğ");
 +        assert!(files["00"].is_empty());
++    }
++
++    #[test]
++    fn recognizes_git_conflict_markers() {
++        let git = "a\n<<<<<<< x\nL\n||||||| b\nb\n=======\nR\n>>>>>>> y\n";
++        assert!(has_git_conflict_markers(git));
++        let jj = "<<<<<<< conflict 1 of 1\n+++++++ x\nL\n------- b\nb\n>>>>>>> ends\n";
++        assert!(!has_git_conflict_markers(jj));
++        assert!(!has_git_conflict_markers("no conflict\n"));
 +    }
 +
 +    #[test]
@@ -1282,10 +1366,10 @@ index 0000000..35b4513
 +}
 diff --git a/crates/git_ui/src/jj_panel.rs b/crates/git_ui/src/jj_panel.rs
 new file mode 100644
-index 0000000..b53f17d
+index 0000000..596b95f
 --- /dev/null
 +++ b/crates/git_ui/src/jj_panel.rs
-@@ -0,0 +1,4275 @@
+@@ -0,0 +1,4731 @@
 +//! A source control panel for Jujutsu repositories.
 +
 +use crate::{
@@ -1387,6 +1471,10 @@ index 0000000..b53f17d
 +        FocusDescription,
 +        /// Focuses the list of changes.
 +        FocusList,
++        /// Shows the files changed in the working copy and its parents.
++        ShowChanges,
++        /// Shows the log graph.
++        ShowLog,
 +    ]
 +);
 +
@@ -1517,11 +1605,22 @@ index 0000000..b53f17d
 +    versions: Vec<Version>,
 +    workspaces: Vec<WorkspaceEntry>,
 +    colocated: bool,
++    /// The closest bookmarks, and how many changes the working copy is ahead.
++    nearest_bookmarks: Option<(Vec<String>, usize)>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum RefreshState {
++    Idle,
++    /// Collecting further events.
++    Waiting,
++    Loading,
 +}
 +
 +#[derive(Clone, PartialEq, Eq)]
 +enum View {
 +    Changes,
++    Log,
 +    /// The earlier versions of a change.
 +    Versions(Arc<Change>),
 +    Workspaces,
@@ -1558,8 +1657,8 @@ index 0000000..b53f17d
 +    },
 +}
 +
-+/// A change being dragged onto another one.
-+struct DraggedChange(Arc<Change>);
++/// Changes being dragged onto another one.
++struct DraggedChanges(Vec<Arc<Change>>);
 +
 +/// Files being dragged onto a change.
 +struct DraggedFiles {
@@ -1655,6 +1754,8 @@ index 0000000..b53f17d
 +    selected: Option<usize>,
 +    /// Files chosen for a shared action: change id and path.
 +    marked: HashSet<(String, String)>,
++    /// Change ids in the log chosen for a shared action.
++    marked_changes: HashSet<String>,
 +    error: Option<SharedString>,
 +    loaded: bool,
 +    active: bool,
@@ -1665,6 +1766,7 @@ index 0000000..b53f17d
 +    /// What the files in open diffs belong to.
 +    hunk_targets: HashMap<BufferId, HunkTarget>,
 +    refresh_task: Task<()>,
++    refresh_state: RefreshState,
 +    _subscriptions: Vec<Subscription>,
 +}
 +
@@ -1686,7 +1788,7 @@ index 0000000..b53f17d
 +        let workspace = workspace.weak_handle();
 +        cx.new(|cx| {
 +            let message_editor = cx.new(|cx| {
-+                let mut editor = Editor::auto_height(2, 8, window, cx);
++                let mut editor = Editor::auto_height(4, 10, window, cx);
 +                editor.set_placeholder_text("Describe the working copy", window, cx);
 +                editor.set_show_gutter(false, cx);
 +                editor.set_show_wrap_guides(false, cx);
@@ -1742,6 +1844,7 @@ index 0000000..b53f17d
 +                rows: Vec::new(),
 +                selected: None,
 +                marked: HashSet::default(),
++                marked_changes: HashSet::default(),
 +                error: None,
 +                loaded: false,
 +                active: false,
@@ -1751,6 +1854,7 @@ index 0000000..b53f17d
 +                list_bounds: Default::default(),
 +                hunk_targets: HashMap::default(),
 +                refresh_task: Task::ready(()),
++                refresh_state: RefreshState::Idle,
 +                _subscriptions: subscriptions,
 +            }
 +        })
@@ -1758,7 +1862,9 @@ index 0000000..b53f17d
 +
 +    fn schedule_refresh(&mut self, cx: &mut Context<Self>) {
 +        self.stale = true;
-+        if self.active && !self.running {
++        // Never restart a refresh for an event: with a steady stream of them it
++        // would never finish. One that is loading looks at `stale` at the end.
++        if self.active && !self.running && self.refresh_state == RefreshState::Idle {
 +            self.refresh_after(REFRESH_DEBOUNCE, cx);
 +        }
 +    }
@@ -1768,12 +1874,14 @@ index 0000000..b53f17d
 +    }
 +
 +    fn refresh_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
-+        self.stale = false;
++        self.refresh_state = RefreshState::Waiting;
 +        self.refresh_task = cx.spawn(async move |this, cx| {
 +            if !delay.is_zero() {
 +                cx.background_executor().timer(delay).await;
 +            }
-+            let Ok((directories, revset, expanded, view)) = this.read_with(cx, |this, cx| {
++            let Ok((directories, revset, expanded, view)) = this.update(cx, |this, cx| {
++                this.stale = false;
++                this.refresh_state = RefreshState::Loading;
 +                (
 +                    this.worktree_directories(cx),
 +                    this.revset.clone(),
@@ -1788,6 +1896,7 @@ index 0000000..b53f17d
 +                .await;
 +            this.update(cx, |this, cx| {
 +                this.loaded = true;
++                this.refresh_state = RefreshState::Idle;
 +                match result {
 +                    Ok(state) => {
 +                        this.error = None;
@@ -1797,6 +1906,9 @@ index 0000000..b53f17d
 +                }
 +                this.rebuild_rows();
 +                cx.notify();
++                if this.stale {
++                    this.schedule_refresh(cx);
++                }
 +            })
 +            .ok();
 +        });
@@ -1835,7 +1947,8 @@ index 0000000..b53f17d
 +                        self.push_files(change, 0, &mut rows);
 +                    }
 +                }
-+                rows.push(Row::Section("Log".into()));
++            }
++            View::Log => {
 +                for line in &self.state.log {
 +                    match line {
 +                        LogLine::Change { graph, change } => {
@@ -2091,13 +2204,17 @@ index 0000000..b53f17d
 +    fn rename_workspace(
 +        &mut self,
 +        root: PathBuf,
++        old_name: String,
 +        new_name: String,
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
 +    ) {
 +        self.perform(
 +            None,
-+            move |repo| async move { repo.rename_workspace(&root, new_name.trim()).await },
++            move |repo| async move {
++                repo.rename_workspace(&root, &old_name, new_name.trim())
++                    .await
++            },
 +            Task::ready(Ok(())),
 +            window,
 +            cx,
@@ -2183,11 +2300,14 @@ index 0000000..b53f17d
 +                let Some(root) = entry.root.clone() else {
 +                    return;
 +                };
++                let old_name = entry.name.clone();
 +                panel.prompt(
 +                    format!("Rename {}", entry.name),
 +                    entry.name.clone(),
 +                    false,
-+                    move |panel, name, window, cx| panel.rename_workspace(root, name, window, cx),
++                    move |panel, name, window, cx| {
++                        panel.rename_workspace(root, old_name, name, window, cx)
++                    },
 +                    window,
 +                    cx,
 +                )
@@ -2258,7 +2378,7 @@ index 0000000..b53f17d
 +        let revset = format!("::@ & files({})", fileset(path));
 +        self.revset_editor
 +            .update(cx, |editor, cx| editor.set_text(revset, window, cx));
-+        self.view = View::Changes;
++        self.view = View::Log;
 +        self.apply_revset(cx);
 +    }
 +
@@ -2318,22 +2438,35 @@ index 0000000..b53f17d
 +    /// Offers what can be done with a change dropped on another one.
 +    fn drop_change(
 +        &mut self,
-+        dragged: &Change,
++        dragged: &[Arc<Change>],
 +        target: &Change,
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
 +    ) {
-+        if dragged.change_id == target.change_id {
++        if dragged
++            .iter()
++            .any(|change| change.change_id == target.change_id)
++        {
 +            return;
 +        }
 +        let panel = cx.weak_entity();
-+        let from = dragged.revision().to_string();
++        let from: Vec<String> = dragged
++            .iter()
++            .map(|change| change.revision().to_string())
++            .collect();
 +        let onto = target.revision().to_string();
-+        let title = format!("{} → {}", dragged.short_id(), target.short_id());
-+        let (movable, target_mutable) = (!dragged.immutable, !target.immutable);
++        let title = match dragged {
++            [change] => format!("{} → {}", change.short_id(), target.short_id()),
++            changes => format!("{} changes → {}", changes.len(), target.short_id()),
++        };
++        let movable = dragged.iter().all(|change| !change.immutable);
++        let target_mutable = !target.immutable;
 +        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
 +            let rebase = |label: &'static str, enabled: bool, what: &str, place: &str| {
-+                let args = ["rebase", what, &from, place, &onto].map(ToString::to_string);
++                let mut args = vec!["rebase".to_string(), place.to_string(), onto.clone()];
++                for from in &from {
++                    args.extend([what.to_string(), from.clone()]);
++                }
 +                let panel = panel.clone();
 +                ContextMenuEntry::new(label)
 +                    .disabled(!enabled)
@@ -2350,7 +2483,7 @@ index 0000000..b53f17d
 +                    .handler(move |window, cx| {
 +                        panel
 +                            .update(cx, |panel, cx| {
-+                                panel.squash(from.clone(), Some(onto.clone()), window, cx)
++                                panel.squash_all(from.clone(), Some(onto.clone()), window, cx)
 +                            })
 +                            .ok();
 +                    })
@@ -2363,7 +2496,7 @@ index 0000000..b53f17d
 +                    "--destination",
 +                ))
 +                .item(rebase(
-+                    "Rebase Only This Change",
++                    "Rebase without Descendants",
 +                    movable,
 +                    "--revisions",
 +                    "--destination",
@@ -2405,13 +2538,41 @@ index 0000000..b53f17d
 +    }
 +
 +    fn toggle_mark(&mut self, ix: usize, cx: &mut Context<Self>) {
-+        if let Some(Row::File { change, file, .. }) = self.rows.get(ix) {
-+            let key = (change.change_id.clone(), file.path.clone());
-+            if !self.marked.remove(&key) {
-+                self.marked.insert(key);
++        match self.rows.get(ix) {
++            Some(Row::File { change, file, .. }) => {
++                let key = (change.change_id.clone(), file.path.clone());
++                if !self.marked.remove(&key) {
++                    self.marked.insert(key);
++                }
 +            }
-+            cx.notify();
++            Some(Row::Change { change, .. }) => {
++                if !self.marked_changes.remove(&change.change_id) {
++                    self.marked_changes.insert(change.change_id.clone());
++                }
++            }
++            _ => return,
 +        }
++        cx.notify();
++    }
++
++    /// The changes an action on `change` applies to: all marked ones if it's one
++    /// of them.
++    fn changes_for_action(&self, change: &Arc<Change>) -> Vec<Arc<Change>> {
++        if !self.marked_changes.contains(&change.change_id) {
++            return vec![change.clone()];
++        }
++        self.state
++            .log
++            .iter()
++            .filter_map(|line| match line {
++                LogLine::Change { change, .. }
++                    if self.marked_changes.contains(&change.change_id) =>
++                {
++                    Some(change.clone())
++                }
++                _ => None,
++            })
++            .collect()
 +    }
 +
 +    /// The files an action on `file` applies to: all marked ones of the same
@@ -2446,19 +2607,30 @@ index 0000000..b53f17d
 +    ) {
 +        window.focus(&self.list_focus_handle, cx);
 +        let modifiers = event.modifiers();
-+        let is_file = matches!(self.rows.get(ix), Some(Row::File { .. }));
-+        if is_file && modifiers.shift {
++        let can_mark = matches!(
++            self.rows.get(ix),
++            Some(Row::File { .. } | Row::Change { .. })
++        );
++        if can_mark && modifiers.shift {
++            // Only rows of the clicked kind, not the files between two changes.
++            let marks_files = matches!(self.rows.get(ix), Some(Row::File { .. }));
 +            let from = self.selected.unwrap_or(ix);
 +            for ix in from.min(ix)..=from.max(ix) {
-+                if let Some(Row::File { change, file, .. }) = self.rows.get(ix) {
-+                    self.marked
-+                        .insert((change.change_id.clone(), file.path.clone()));
++                match self.rows.get(ix) {
++                    Some(Row::File { change, file, .. }) if marks_files => {
++                        self.marked
++                            .insert((change.change_id.clone(), file.path.clone()));
++                    }
++                    Some(Row::Change { change, .. }) if !marks_files => {
++                        self.marked_changes.insert(change.change_id.clone());
++                    }
++                    _ => {}
 +                }
 +            }
 +            self.select(ix, cx);
 +            return;
 +        }
-+        if is_file && modifiers.secondary(cx) {
++        if can_mark && modifiers.secondary(cx) {
 +            self.toggle_mark(ix, cx);
 +            self.select(ix, cx);
 +            return;
@@ -2480,12 +2652,10 @@ index 0000000..b53f17d
 +    fn discard_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 +        match self.selected_row() {
 +            Some(Row::File { change, file, .. }) => self.restore_file(&change, &file, window, cx),
-+            Some(Row::Change { change, .. }) => self.run(
-+                ["abandon", change.revision()],
-+                Some("Abandoned; Undo brings the change back"),
-+                window,
-+                cx,
-+            ),
++            Some(Row::Change { change, .. }) => {
++                let changes = self.changes_for_action(&change);
++                self.abandon(&changes, window, cx)
++            }
 +            Some(Row::Bookmark(bookmark)) if bookmark.remote.is_none() => {
 +                self.delete_bookmark(&bookmark, window, cx)
 +            }
@@ -2512,14 +2682,40 @@ index 0000000..b53f17d
 +        self.show_context_menu(menu, position, window, cx);
 +    }
 +
-+    /// Opens a conflicted file at its first conflict marker.
++    /// Opens a conflicted file at its first conflict, with markers the editor
++    /// shows buttons for where possible.
 +    fn open_conflict(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
 +        let Some(repo) = &self.state.repo else {
 +            return;
 +        };
++        let repo = repo.clone();
++        let relative_path = path.to_string();
 +        let path = repo.root().join(path);
 +        let workspace = self.workspace.clone();
++        let project = self.project.clone();
 +        cx.spawn_in(window, async move |_, cx| {
++            let buffer = project
++                .update(cx, |project, cx| project.open_local_buffer(&path, cx))
++                .await?;
++            // jj would mistake unsaved edits for the old state, so leave those alone.
++            if !buffer.read_with(cx, |buffer, _| buffer.is_dirty()) {
++                let version = buffer.read_with(cx, |buffer, _| buffer.version());
++                let text = cx
++                    .background_spawn(async move { repo.git_style_conflict(&relative_path).await })
++                    .await?;
++                let changed = buffer.update(cx, |buffer, cx| match text {
++                    Some(text) if buffer.version() == version && buffer.text() != text => {
++                        buffer.set_text(text, cx);
++                        true
++                    }
++                    _ => false,
++                });
++                if changed {
++                    project
++                        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
++                        .await?;
++                }
++            }
 +            let item = workspace
 +                .update_in(cx, |workspace, window, cx| {
 +                    workspace.open_abs_path(path, OpenOptions::default(), window, cx)
@@ -2695,6 +2891,26 @@ index 0000000..b53f17d
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
 +    ) {
++        self.squash_all(vec![from], into, window, cx)
++    }
++
++    fn abandon(&mut self, changes: &[Arc<Change>], window: &mut Window, cx: &mut Context<Self>) {
++        let revisions = changes.iter().map(|change| change.revision().to_string());
++        self.run(
++            std::iter::once("abandon".to_string()).chain(revisions),
++            Some("Abandoned; Undo goes back"),
++            window,
++            cx,
++        )
++    }
++
++    fn squash_all(
++        &mut self,
++        from: Vec<String>,
++        into: Option<String>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
 +        self.perform(
 +            None,
 +            |repo| async move {
@@ -2807,6 +3023,34 @@ index 0000000..b53f17d
 +                if !name.is_empty() {
 +                    panel.run(
 +                        ["bookmark", "set", "-r", revision.as_str(), "--", name],
++                        None,
++                        window,
++                        cx,
++                    )
++                }
++            },
++            window,
++            cx,
++        )
++    }
++
++    fn prompt_new_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        // An empty working copy is usually just the place for the next change.
++        let change = match &self.state.working_copy[..] {
++            [change, parent] if change.empty && change.description.is_empty() => parent,
++            [change, ..] => change,
++            [] => return,
++        };
++        let revision = change.revision().to_string();
++        self.prompt(
++            format!("New bookmark on {} {}", change.short_id(), change.title()),
++            String::new(),
++            false,
++            move |panel, name, window, cx| {
++                let name = name.trim();
++                if !name.is_empty() {
++                    panel.run(
++                        ["bookmark", "create", "-r", revision.as_str(), "--", name],
 +                        None,
 +                        window,
 +                        cx,
@@ -3303,6 +3547,10 @@ index 0000000..b53f17d
 +        cx: &mut Context<Self>,
 +    ) -> Entity<ContextMenu> {
 +        let panel = cx.weak_entity();
++        let changes = self.changes_for_action(change);
++        if changes.len() > 1 {
++            return Self::changes_menu(panel, changes, window, cx);
++        }
 +        let change = change.clone();
 +        let mutable = !change.immutable;
 +        ContextMenu::build(window, cx, move |menu, _, _| {
@@ -3435,6 +3683,55 @@ index 0000000..b53f17d
 +            }))
 +            .separator()
 +            .item(command("Abandon", mutable, args(&["abandon", &revision])))
++        })
++    }
++
++    fn changes_menu(
++        panel: WeakEntity<Self>,
++        changes: Vec<Arc<Change>>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Entity<ContextMenu> {
++        ContextMenu::build(window, cx, move |menu, _, _| {
++            let mutable = changes.iter().all(|change| !change.immutable);
++            let command = |label: &'static str, enabled: bool, command: &str| {
++                let mut args = vec![command.to_string()];
++                args.extend(changes.iter().map(|change| change.revision().to_string()));
++                let panel = panel.clone();
++                ContextMenuEntry::new(label)
++                    .disabled(!enabled)
++                    .handler(move |window, cx| {
++                        panel
++                            .update(cx, |panel, cx| panel.run(args.clone(), None, window, cx))
++                            .ok();
++                    })
++            };
++            // The log is newest first, so the last one is the lowest.
++            let squash = {
++                let mut from: Vec<String> = changes
++                    .iter()
++                    .map(|change| change.revision().to_string())
++                    .collect();
++                let into = from.pop();
++                // Descriptions read from the oldest change to the newest.
++                from.reverse();
++                let panel = panel.clone();
++                ContextMenuEntry::new("Squash into the Lowest One")
++                    .disabled(!mutable)
++                    .handler(move |window, cx| {
++                        panel
++                            .update(cx, |panel, cx| {
++                                panel.squash_all(from.clone(), into.clone(), window, cx)
++                            })
++                            .ok();
++                    })
++            };
++            menu.header(format!("{} changes", changes.len()))
++                .item(squash)
++                .item(command("New Merge of These", true, "new"))
++                .item(command("Duplicate", true, "duplicate"))
++                .separator()
++                .item(command("Abandon", mutable, "abandon"))
 +        })
 +    }
 +
@@ -3596,6 +3893,7 @@ index 0000000..b53f17d
 +            Row::File { change, file, .. } => self
 +                .marked
 +                .contains(&(change.change_id.clone(), file.path.clone())),
++            Row::Change { change, .. } => self.marked_changes.contains(&change.change_id),
 +            _ => false,
 +        };
 +        let item = ListItem::new(ix)
@@ -4126,14 +4424,18 @@ index 0000000..b53f17d
 +                    })
 +                    .child(description_label(change)),
 +            );
-+        let label = SharedString::from(format!("{} {}", change.short_id(), change.title()));
++        let changes = self.changes_for_action(change);
++        let label = SharedString::from(match changes.len() {
++            1 => format!("{} {}", change.short_id(), change.title()),
++            count => format!("{count} changes"),
++        });
 +        div()
 +            .id(("jj-change", ix))
 +            .child(item)
-+            .on_drag(DraggedChange(change.clone()), move |_, _, _, cx| {
++            .on_drag(DraggedChanges(changes), move |_, _, _, cx| {
 +                cx.new(|_| DragLabel(label.clone()))
 +            })
-+            .drag_over::<DraggedChange>(|style, _, _, cx| {
++            .drag_over::<DraggedChanges>(|style, _, _, cx| {
 +                style.bg(cx.theme().colors().drop_target_background)
 +            })
 +            .drag_over::<DraggedFiles>(|style, _, _, cx| {
@@ -4141,7 +4443,7 @@ index 0000000..b53f17d
 +            })
 +            .on_drop(cx.listener({
 +                let change = change.clone();
-+                move |this, dragged: &DraggedChange, window, cx| {
++                move |this, dragged: &DraggedChanges, window, cx| {
 +                    this.drop_change(&dragged.0, &change, window, cx)
 +                }
 +            }))
@@ -4241,7 +4543,8 @@ index 0000000..b53f17d
 +            .child(
 +                h_flex()
 +                    .gap_1()
-+                    .child(Label::new("Jujutsu").size(LabelSize::Small))
++                    .min_w_0()
++                    .child(self.render_nearest_bookmark(cx))
 +                    .when(self.running, |header| {
 +                        header.child(
 +                            Label::new("running…")
@@ -4364,26 +4667,109 @@ index 0000000..b53f17d
 +            )
 +    }
 +
++    fn render_nearest_bookmark(&self, cx: &mut Context<Self>) -> impl IntoElement {
++        let (label, tooltip) = match &self.state.nearest_bookmarks {
++            Some((names, 0)) => (
++                names.join(", "),
++                "The working copy is at this bookmark".to_string(),
++            ),
++            Some((names, ahead)) => (
++                format!("{} +{ahead}", names.join(", ")),
++                format!("The working copy is {ahead} changes ahead of this bookmark"),
++            ),
++            None => (
++                "No bookmark".to_string(),
++                "There is no bookmark below the working copy".to_string(),
++            ),
++        };
++        Button::new("nearest-bookmark", label)
++            .label_size(LabelSize::Small)
++            .truncate(true)
++            .start_icon(
++                Icon::new(IconName::Bookmark)
++                    .size(IconSize::XSmall)
++                    .color(Color::Muted),
++            )
++            .tooltip(Tooltip::text(tooltip))
++            .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Bookmarks, cx)))
++    }
++
++    /// The same tabs as in the Git panel.
++    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
++        let count = self
++            .state
++            .working_copy
++            .first()
++            .and_then(|change| self.state.files.get(&change.commit_id))
++            .map_or(0, |files| files.len());
++        let tab = |id: &'static str, label: &'static str, count: usize, view: View| {
++            let active = self.view == view;
++            h_flex()
++                .id(id)
++                .cursor_pointer()
++                .h_full()
++                .py_1()
++                .gap_1()
++                .flex_1()
++                .justify_center()
++                .hover(|style| style.bg(cx.theme().colors().element_hover))
++                .border_b_1()
++                .when(!active, |tab| {
++                    tab.bg(cx.theme().colors().editor_background.opacity(0.6))
++                        .border_color(cx.theme().colors().border.opacity(0.6))
++                })
++                .child(Label::new(label).when(!active, |label| label.color(Color::Muted)))
++                .when(count > 0, |tab| {
++                    tab.child(
++                        Label::new(format!("({count})"))
++                            .size(LabelSize::Small)
++                            .color(Color::Muted),
++                    )
++                })
++                .on_click(cx.listener(move |this, _, _, cx| this.set_view(view.clone(), cx)))
++        };
++        h_flex()
++            .flex_none()
++            .h(ui::Tab::container_height(cx))
++            .w_full()
++            .child(tab("jj-changes-tab", "Changes", count, View::Changes))
++            .child(
++                ui::Divider::vertical()
++                    .color(ui::DividerColor::BorderFaded)
++                    .h_full(),
++            )
++            .child(tab("jj-log-tab", "Log", 0, View::Log))
++    }
++
 +    fn render_message_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
 +        v_flex()
 +            .key_context("JjDescription")
-+            .p_2()
-+            .gap_1p5()
-+            .border_b_1()
-+            .border_color(cx.theme().colors().border_variant)
++            .id("jj-description")
++            .flex_none()
++            .border_t_1()
++            .border_color(cx.theme().colors().border)
++            .bg(cx.theme().colors().editor_background)
++            .on_click(cx.listener(|this, _, window, cx| {
++                window.focus(&this.message_editor.focus_handle(cx), cx)
++            }))
 +            .child(
 +                div()
-+                    .p_1p5()
-+                    .rounded_sm()
-+                    .border_1()
-+                    .border_color(cx.theme().colors().border)
-+                    .bg(cx.theme().colors().editor_background)
++                    .pt_2()
++                    .px_2()
++                    .cursor_text()
 +                    .child(self.message_editor.clone()),
 +            )
 +            .child(
 +                h_flex()
++                    .p_1p5()
 +                    .gap_1()
-+                    .justify_end()
++                    .children(
++                        self.state
++                            .working_copy
++                            .first()
++                            .map(|change| change_id_label(change, cx)),
++                    )
++                    .child(div().flex_1())
 +                    .child(
 +                        Button::new("describe", "Describe")
 +                            .label_size(LabelSize::Small)
@@ -4449,10 +4835,10 @@ index 0000000..b53f17d
 +
 +    fn render_versions_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
 +        h_flex().px_2().py_1().child(
-+            Button::new("back", "Back to Changes")
++            Button::new("back", "Back to Log")
 +                .label_size(LabelSize::Small)
 +                .start_icon(Icon::new(IconName::ArrowLeft).size(IconSize::Small))
-+                .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Changes, cx))),
++                .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Log, cx))),
 +        )
 +    }
 +
@@ -4513,10 +4899,14 @@ index 0000000..b53f17d
 +    };
 +    repo.snapshot().await?;
 +    let working_copy = repo.working_copy().await?;
-+    let log = repo
-+        .log(revset.as_deref())
-+        .await
-+        .context("failed to load the log")?;
++    let log = match view {
++        View::Log => repo
++            .log(revset.as_deref())
++            .await
++            .context("failed to load the log")?,
++        _ => Vec::new(),
++    };
++    let nearest_bookmarks = repo.nearest_bookmarks().await?;
 +    let mut commit_ids: Vec<String> = working_copy
 +        .iter()
 +        .map(|change| change.commit_id.clone())
@@ -4552,6 +4942,7 @@ index 0000000..b53f17d
 +    };
 +    Ok(RepoState {
 +        colocated: repo.is_colocated(),
++        nearest_bookmarks,
 +        versions,
 +        workspaces,
 +        repo: Some(repo),
@@ -4750,13 +5141,21 @@ index 0000000..b53f17d
 +            .on_action(cx.listener(|this, _: &FocusDescription, window, cx| {
 +                window.focus(&this.message_editor.focus_handle(cx), cx)
 +            }))
++            .on_action(cx.listener(|this, _: &ShowChanges, _, cx| {
++                this.set_view(View::Changes, cx)
++            }))
++            .on_action(cx.listener(|this, _: &ShowLog, _, cx| this.set_view(View::Log, cx)))
 +            .on_action(cx.listener(|this, _: &FocusList, window, cx| {
 +                window.focus(&this.list_focus_handle, cx)
 +            }))
 +            .size_full()
 +            .overflow_hidden()
 +            .bg(cx.theme().colors().panel_background)
-+            .when(has_repo, |panel| panel.child(self.render_header(cx)))
++            .when(has_repo, |panel| {
++                panel
++                    .child(self.render_header(cx))
++                    .child(self.render_tab_bar(cx))
++            })
 +            .children(self.error.clone().map(|error| {
 +                let stale = is_stale_error(&error);
 +                v_flex()
@@ -4808,10 +5207,24 @@ index 0000000..b53f17d
 +                    .when(matches!(self.view, View::Versions(_)), |panel| {
 +                        panel.child(self.render_versions_header(cx))
 +                    })
-+                    .when(self.view == View::Changes, |panel| {
-+                        panel
-+                            .child(self.render_message_editor(cx))
-+                            .child(self.render_revset_editor(cx))
++                    .when(self.view == View::Bookmarks, |panel| {
++                        panel.child(
++                            h_flex().px_2().py_1().child(
++                                Button::new("add-bookmark", "New Bookmark…")
++                                    .label_size(LabelSize::Small)
++                                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
++                                    .disabled(self.running)
++                                    .tooltip(Tooltip::text(
++                                        "On the working copy, or on its parent if the working copy is empty",
++                                    ))
++                                    .on_click(cx.listener(|this, _, window, cx| {
++                                        this.prompt_new_bookmark(window, cx)
++                                    })),
++                            ),
++                        )
++                    })
++                    .when(self.view == View::Log, |panel| {
++                        panel.child(self.render_revset_editor(cx))
 +                    })
 +                    .child(
 +                        div()
@@ -4830,6 +5243,7 @@ index 0000000..b53f17d
 +                            }))
 +                            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| {
 +                                this.marked.clear();
++                                this.marked_changes.clear();
 +                                cx.notify();
 +                            }))
 +                            .on_action(cx.listener(|this, _: &ToggleMark, window, cx| {
@@ -4898,6 +5312,9 @@ index 0000000..b53f17d
 +                            )
 +                            .vertical_scrollbar_for(&self.scroll_handle, window, cx),
 +                    )
++                    .when(self.view == View::Changes, |panel| {
++                        panel.child(self.render_message_editor(cx))
++                    })
 +            })
 +            .children(self.context_menu.as_ref().map(|context_menu| {
 +                deferred(
@@ -4990,28 +5407,36 @@ index 0000000..b53f17d
 +        true
 +    }
 +
-+    async fn wait_until(
-+        panel: &Entity<JjPanel>,
-+        cx: &mut VisualTestContext,
-+        condition: impl Fn(&JjPanel) -> bool,
-+    ) {
-+        for _ in 0..500 {
-+            cx.executor().advance_clock(REFRESH_DEBOUNCE);
-+            cx.run_until_parked();
-+            if panel.read_with(cx, |panel, _| {
-+                assert_eq!(panel.error, None);
-+                !panel.running && condition(panel)
-+            }) {
-+                return;
++    /// Names the calling line when it times out, which an async function can't.
++    #[track_caller]
++    fn wait_until<'a>(
++        panel: &'a Entity<JjPanel>,
++        cx: &'a mut VisualTestContext,
++        condition: impl Fn(&JjPanel) -> bool + 'a,
++    ) -> impl Future<Output = ()> + 'a {
++        let caller = std::panic::Location::caller();
++        async move {
++            for _ in 0..500 {
++                cx.executor().advance_clock(REFRESH_DEBOUNCE);
++                cx.run_until_parked();
++                if panel.read_with(cx, |panel, _| {
++                    assert_eq!(panel.error, None, "at {caller}");
++                    !panel.running && condition(panel)
++                }) {
++                    return;
++                }
++                std::thread::sleep(Duration::from_millis(20));
 +            }
-+            std::thread::sleep(Duration::from_millis(20));
++            panel.read_with(cx, |panel, _| {
++                panic!(
++                    "timed out at {caller}\nworking copy: {:#?}\nversions: {:#?}\nlog: {}\nworkspaces: {:?}",
++                    panel.state.working_copy,
++                    panel.state.versions,
++                    panel.state.log.len(),
++                    panel.state.workspaces
++                )
++            })
 +        }
-+        panel.read_with(cx, |panel, _| {
-+            panic!(
-+                "timed out\nworking copy: {:#?}\nbookmarks: {:?}",
-+                panel.state.working_copy, panel.state.bookmarks
-+            )
-+        })
 +    }
 +
 +    #[gpui::test]
@@ -5083,6 +5508,29 @@ index 0000000..b53f17d
 +        wait_until(&panel, cx, |panel| panel.state.colocated).await;
 +        assert!(root.join(".git").exists());
 +
++        // A steady stream of events doesn't keep the panel from loading.
++        jj(&root, &["describe", "-m", "both, edited"]);
++        let mut loaded = false;
++        for _ in 0..500 {
++            panel.update(cx, |panel, cx| panel.schedule_refresh(cx));
++            cx.executor().advance_clock(REFRESH_DEBOUNCE / 2);
++            cx.run_until_parked();
++            loaded = panel.read_with(cx, |panel, _| {
++                panel.state.working_copy[0].title() == "both, edited"
++            });
++            if loaded {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        assert!(loaded, "events kept restarting the refresh");
++        jj(&root, &["describe", "-m", "both"]);
++        panel.update(cx, |panel, cx| panel.refresh(cx));
++        wait_until(&panel, cx, |panel| {
++            panel.state.working_copy[0].title() == "both"
++        })
++        .await;
++
 +        // Enter on a file opens its diff.
 +        panel.update_in(cx, |panel, window, cx| {
 +            window.focus(&panel.list_focus_handle, cx)
@@ -5144,6 +5592,17 @@ index 0000000..b53f17d
 +        let split = panel.read_with(cx, |panel, _| panel.state.working_copy[0].change_id.clone());
 +        panel.update_in(cx, |panel, window, cx| {
 +            window.focus(&panel.list_focus_handle, cx)
++        });
++        cx.simulate_keystrokes("2");
++        wait_until(&panel, cx, |panel| !panel.state.log.is_empty()).await;
++        cx.simulate_keystrokes("1");
++        cx.run_until_parked();
++        // "both" and "split off" are on top of the bookmark at "base".
++        panel.read_with(cx, |panel, _| {
++            assert_eq!(
++                panel.state.nearest_bookmarks,
++                Some((vec!["topic".to_string()], 2))
++            )
 +        });
 +        cx.simulate_keystrokes("home n");
 +        wait_until(&panel, cx, |panel| {
@@ -5207,7 +5666,7 @@ index 0000000..b53f17d
 +        panel.update_in(cx, |panel, window, cx| {
 +            panel.select_last(&menu::SelectLast, window, cx);
 +            panel.open_menu(window, cx);
-+            panel.rename_workspace(side.clone(), "other".into(), window, cx)
++            panel.rename_workspace(side.clone(), "side".into(), "other".into(), window, cx)
 +        });
 +        wait_until(&panel, cx, |panel| {
 +            let names = panel.state.workspaces.iter().map(|entry| &entry.name);
@@ -5260,10 +5719,77 @@ index 0000000..b53f17d
 +            &["file", "show", "-r", &side_change, "unsaved.txt"]
 +        ));
 +
++        // Several changes at once.
++        for title in ["m1", "m2", "m3"] {
++            jj(&root, &["new", "-m", title]);
++            std::fs::write(root.join(title), title).unwrap();
++        }
++        panel.update_in(cx, |panel, window, cx| {
++            panel.revset_editor.update(cx, |editor, cx| {
++                editor.set_text("description(glob:\"m?\\n\")", window, cx)
++            });
++            panel.view = View::Log;
++            panel.apply_revset(cx);
++            window.focus(&panel.list_focus_handle, cx);
++        });
++        let titles = |panel: &JjPanel| -> Vec<String> {
++            let line = |line: &LogLine| match line {
++                LogLine::Change { change, .. } => Some(change.title().to_string()),
++                LogLine::Graph(_) => None,
++            };
++            panel.state.log.iter().filter_map(line).collect()
++        };
++        wait_until(&panel, cx, |panel| titles(panel) == ["m3", "m2", "m1"]).await;
++        cx.simulate_keystrokes("home space space");
++        let changes = panel.update_in(cx, |panel, window, cx| {
++            panel.select_first(&menu::SelectFirst, window, cx);
++            let Some(Row::Change { change, .. }) = panel.selected_row() else {
++                unreachable!()
++            };
++            panel.open_menu(window, cx);
++            panel.changes_for_action(&change)
++        });
++        assert_eq!(changes.len(), 2);
++        panel.update_in(cx, |panel, window, cx| {
++            let from = vec![changes[1].revision().into(), changes[0].revision().into()];
++            panel.squash_all(from, Some("description(glob:\"m1*\")".into()), window, cx)
++        });
++        wait_until(&panel, cx, |panel| titles(panel).is_empty()).await;
++        let output = util::command::new_std_command("jj")
++            .current_dir(&root)
++            .args(["log", "--no-graph", "-r", "description(glob:\"m1*\")"])
++            .args([
++                "-T",
++                "description ++ self.diff().files().map(|f| f.path()).join(\" \")",
++            ])
++            .output()
++            .unwrap();
++        assert_eq!(
++            String::from_utf8_lossy(&output.stdout),
++            "m1\n\nm2\n\nm3\nm1 m2 m3"
++        );
++
 +        // Push a bookmark, and see it on the remote.
 +        panel.update(cx, |panel, cx| panel.set_view(View::Bookmarks, cx));
 +        wait_until(&panel, cx, |panel| !panel.state.bookmarks.is_empty()).await;
-+        let pattern = panel.read_with(cx, |panel, _| panel.state.bookmarks[0].pattern());
++        panel.update_in(cx, |panel, window, cx| {
++            panel.prompt_new_bookmark(window, cx)
++        });
++        cx.run_until_parked();
++        cx.simulate_input("made-here");
++        cx.simulate_keystrokes("enter");
++        wait_until(&panel, cx, |panel| {
++            panel
++                .state
++                .bookmarks
++                .iter()
++                .any(|bookmark| bookmark.name == "made-here")
++        })
++        .await;
++        let pattern = panel.read_with(cx, |panel, _| {
++            let topic = |bookmark: &&Bookmark| bookmark.name == "topic";
++            panel.state.bookmarks.iter().find(topic).unwrap().pattern()
++        });
 +        panel.update_in(cx, |panel, window, cx| {
 +            panel.run(
 +                ["git", "push", "--bookmark", pattern.as_str()],
@@ -5445,8 +5971,13 @@ index 0000000..b53f17d
 +            panel.set_expanded(false, cx);
 +            assert!(matches!(panel.selected_row(), Some(Row::Group(_))));
 +            panel.open_menu(window, cx);
++            panel.set_view(View::Log, cx);
++        });
++        wait_until(&panel, cx, |panel| !panel.state.log.is_empty()).await;
++        panel.update_in(cx, |panel, window, cx| {
 +            panel.select_last(&menu::SelectLast, window, cx);
 +            assert!(matches!(panel.selected_row(), Some(Row::Change { .. })));
++            panel.set_view(View::Changes, cx);
 +        });
 +        cx.run_until_parked();
 +
@@ -5486,6 +6017,15 @@ index 0000000..b53f17d
 +        std::fs::write(root.join("src/a.txt"), "other\n").unwrap();
 +        jj(&root, &["new", "@", "description(exact:\"first\\n\")"]);
 +        panel.update(cx, |panel, cx| panel.set_view(View::Changes, cx));
++        wait_until(&panel, cx, |panel| panel.state.conflicts == ["src/a.txt"]).await;
++        // Opening it switches to markers the editor knows, without resolving it.
++        panel.update_in(cx, |panel, window, cx| {
++            panel.open_conflict("src/a.txt", window, cx)
++        });
++        let conflict_text = || std::fs::read_to_string(root.join("src/a.txt")).unwrap();
++        wait_until(&panel, cx, |_| conflict_text().contains("\n=======\n")).await;
++        panel.update(cx, |panel, cx| panel.refresh(cx));
++        cx.run_until_parked();
 +        wait_until(&panel, cx, |panel| panel.state.conflicts == ["src/a.txt"]).await;
 +        panel.update_in(cx, |panel, window, cx| {
 +            panel.select_first(&menu::SelectFirst, window, cx);
@@ -5553,7 +6093,7 @@ index 0000000..b53f17d
 +            let version = panel.state.versions[0].clone();
 +            panel.open_version(version, window, cx);
 +            let target = panel.state.working_copy[0].clone();
-+            panel.drop_change(&first, &target, window, cx);
++            panel.drop_change(std::slice::from_ref(&first), &target, window, cx);
 +        });
 +        cx.run_until_parked();
 +

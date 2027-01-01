@@ -154,21 +154,26 @@ nix run github:elwrcl/gen7-zeditor
 `ctrl-shift-g` opens it. It runs the `jj` on your `PATH` and needs a local
 project.
 
-- The files changed in the working copy and its parents, optionally grouped by
+- At the top, the closest bookmark and how many changes the working copy is ahead
+  of it.
+- **Changes** tab: the files changed in the working copy and its parents, optionally grouped by
   folder. Clicking one shows its diff; the working copy's side can be edited.
   Ctrl- or shift-click marks several files to squash, move or discard together.
 - Squash, Split and Discard buttons on every hunk of a diff. With lines selected
   they apply to just those lines. They are also available as
   `jj_panel::SquashSelection`, `SplitSelection` and `DiscardSelection`.
-- Conflicted files, which open at the first conflict. Right-click to take one
-  side.
-- A description editor: `alt-enter` describes the working copy, `ctrl-enter`
+- Conflicted files. They open at the first conflict, rewritten with Git's conflict
+  markers where possible, so Zed's buttons for choosing a side work. Right-click
+  to take one side for the whole file.
+- A description editor at the bottom: `alt-enter` describes the working copy, `ctrl-enter`
   also starts a new change (`jj commit`).
-- The log graph, filtered by a revset. Clicking a change lists its files;
+- **Log** tab: the graph, filtered by a revset. Clicking a change lists its files;
   right-click for edit, new, describe, squash, rebase, merge, duplicate, revert,
   bookmark, push, abandon and the change's earlier versions. Dropping a change on
   another one offers to rebase or squash it, dropping files moves them there.
-- Bookmarks: move, rename, delete, forget, push, track and untrack.
+  Ctrl- or shift-click marks several changes to squash, rebase, merge, duplicate
+  or abandon together.
+- Bookmarks: create, move, rename, delete, forget, push, track and untrack.
 - Workspaces: create one next to the repository (`repo` and `tests` give
   `repo-tests`), open it in a new window, rename, forget or delete it. When another
   workspace rewrote this one's working copy, the panel offers to update the files.
@@ -181,7 +186,8 @@ Keys while the list is focused:
 | Key                 | Action                                             |
 | ------------------- | -------------------------------------------------- |
 | arrows, `enter`     | move, expand or collapse, open                     |
-| `space`             | mark a file                                        |
+| `1`, `2`            | Changes tab, Log tab                               |
+| `space`             | mark a file or change                                       |
 | `o`                 | open the file itself                               |
 | `s`                 | squash into the parent                             |
 | `delete`            | discard a file, abandon a change, delete a bookmark |
